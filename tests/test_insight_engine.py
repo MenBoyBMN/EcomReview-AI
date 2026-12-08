@@ -29,7 +29,7 @@ class TestInsightEngine:
         assert verify_numbers_in_statement(bad_stmt, allowed) is False
 
     def test_generate_and_persist_insights(self, tmp_path):
-        db = DatabaseManager(tmp_path / "test_insights.db")
+        db = DatabaseManager()
         for i in range(10):
             pol = "negative" if i < 3 else "positive"
             db.upsert_review_and_opinions(
@@ -62,7 +62,7 @@ class TestInsightEngine:
             assert len(ins["evidence_ids"]) >= 2
 
     def test_insight_llm_mode_accepts_grounded_and_rejects_hallucinated(self, tmp_path):
-        db = DatabaseManager(tmp_path / "test_ins_llm.db")
+        db = DatabaseManager()
         for i in range(6):
             pol = "negative" if i < 3 else "positive"
             db.upsert_review_and_opinions(

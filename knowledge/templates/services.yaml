@@ -1,0 +1,172 @@
+# Domain Playbook: Dịch vụ — Spa, Phòng khám, Giáo dục & Sửa chữa
+domain: "services_sme_vn"
+industry: "services"
+display_name: "Dịch vụ — Spa, Phòng khám, Giáo dục & Sửa chữa"
+version: "1.0.0"
+
+aspect_labels:
+  WATERPROOF: "Quy trình vệ sinh & Khử khuẩn"
+  MATERIAL_DURABILITY: "Tay nghề chuyên môn & Thiết bị"
+  FIT_SIZE: "Mức độ phù hợp nhu cầu & Gói dịch vụ"
+  COMFORT_USABILITY: "Đặt lịch hẹn & Thời gian chờ"
+  PRICE_VALUE: "Chi phí & Minh bạch bảng giá"
+  PACKAGING_SHIPPING: "Hồ sơ / Đón tiếp & Hậu mãi"
+  CUSTOMER_SERVICE: "Thái độ nhân viên & Tư vấn"
+  ACCESSIBILITY_DESIGN: "Không gian cơ sở & Tiện nghi"
+
+aspect_descriptions:
+  WATERPROOF: "Độ sạch sẽ dụng cụ, khăn, giường trị liệu, phòng khám, quy trình khử khuẩn an toàn."
+  MATERIAL_DURABILITY: "Chuyên môn kỹ thuật viên/bác sĩ/giáo viên/thợ, hiệu quả dịch vụ, chất lượng máy móc thiết bị."
+  FIT_SIZE: "Lộ trình/gói dịch vụ có đúng nhu cầu và tình trạng khách hàng không."
+  COMFORT_USABILITY: "Quy trình đặt lịch hẹn, thời gian chờ đợi, sự thoải mái và thư giãn trong quá trình trải nghiệm."
+  PRICE_VALUE: "Giá dịch vụ có minh bạch không, có phát sinh chi phí ẩn hay chèo kéo mua thêm gói không."
+  PACKAGING_SHIPPING: "Quy trình đón tiếp, nhắc lịch hẹn, giao trả kết quả/tài liệu và chăm sóc sau dịch vụ."
+  CUSTOMER_SERVICE: "Thái độ lễ tân, tư vấn viên, phản hồi tin nhắn và xử lý khiếu nại."
+  ACCESSIBILITY_DESIGN: "Không gian phòng ốc, mùi hương, ánh sáng, âm thanh, bãi đỗ xe và biển chỉ dẫn."
+
+aspect_keywords:
+  WATERPROOF: ["sạch", "vệ sinh", "khử khuẩn", "bẩn", "hôi", "khăn", "dụng cụ"]
+  MATERIAL_DURABILITY: ["tay nghề", "kỹ thuật", "bác sĩ", "giáo viên", "thợ", "hiệu quả", "đau", "lỗi", "máy", "chất lượng"]
+  FIT_SIZE: ["gói", "lộ trình", "phù hợp", "nhu cầu", "tình trạng", "bài giảng", "vừa"]
+  COMFORT_USABILITY: ["đặt lịch", "chờ", "lâu", "đúng giờ", "thư giãn", "thoải mái", "tiện"]
+  PRICE_VALUE: ["giá", "chi phí", "đắt", "rẻ", "phát sinh", "chèo kéo", "upsell", "tiền"]
+  PACKAGING_SHIPPING: ["hẹn", "đón tiếp", "hồ sơ", "kết quả", "hậu mãi", "bảo hành", "nhắc lịch", "giao"]
+  CUSTOMER_SERVICE: ["tư vấn", "lễ tân", "nhân viên", "thái độ", "cskh", "hỗ trợ", "nhiệt tình", "nhắn tin"]
+  ACCESSIBILITY_DESIGN: ["không gian", "phòng", "đẹp", "mùi", "ồn", "ánh sáng", "bãi xe", "tiện nghi"]
+
+guardrails:
+  overclaim_keywords:
+    - "cam kết khỏi 100%"
+    - "hiệu quả vĩnh viễn"
+    - "không bao giờ tái phát"
+    - "bảo hành trọn đời"
+    - "chữa dứt điểm 100%"
+  prohibited_policy_keywords:
+    - "tặng tiền đổi 5 sao"
+    - "hoàn tiền nếu đánh giá 5 sao"
+    - "xóa đánh giá 1 sao"
+    - "mua hộ đánh giá ảo"
+    - "chuyển khoản ngoài sàn"
+    - "zalo cá nhân để nhận hoàn tiền"
+  deadline_keywords:
+    - "giờ"
+    - "ngày"
+    - "tuần"
+    - "24h"
+    - "48h"
+    - "72h"
+    - "ngay"
+    - "trong vòng"
+
+playbook_rules:
+  - rule_id: "SV_01"
+    aspect: "MATERIAL_DURABILITY"
+    trigger: "TOP_PAIN"
+    action_type: "OPS"
+    is_marketing: false
+    title: "Tái đào tạo tay nghề chuẩn hóa và kiểm tra thao tác kỹ thuật viên định kỳ"
+    what_to_do: "Tổ chức buổi đánh giá tay nghề nội bộ, phân nhóm ca khó cho chuyên viên giàu kinh nghiệm và kiểm tra quy chuẩn thiết bị trước mỗi ca."
+    how_and_when: "Lên lịch kiểm tra và bồi dưỡng chuyên môn trong vòng 48h."
+    success_metric: "Giảm phản hồi chưa hài lòng về tay nghề/chuyên môn xuống dưới 5% trong 30 ngày."
+    effort: "MEDIUM"
+    impact: "HIGH"
+
+  - rule_id: "SV_02"
+    aspect: "COMFORT_USABILITY"
+    trigger: "TOP_PAIN"
+    action_type: "OPS"
+    is_marketing: false
+    title: "Áp dụng khung giờ đặt lịch có vùng đệm và nhắn tin nhắc hẹn trước 2 tiếng"
+    what_to_do: "Tách khoảng đệm 15 phút giữa các ca đặt lịch để khách có lịch hẹn được phục vụ đúng giờ, không phải chờ đợi lâu tại sảnh."
+    how_and_when: "Điều chỉnh sổ lịch hẹn và quy trình lễ tân trong vòng 24h."
+    success_metric: "Tăng tỷ lệ phục vụ đúng giờ hẹn lên trên 95% trong 14 ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+  - rule_id: "SV_03"
+    aspect: "PRICE_VALUE"
+    trigger: "TOP_PAIN"
+    action_type: "LISTING_UPDATE"
+    is_marketing: true
+    title: "Công khai bảng giá trọn gói và cam kết không phát sinh chi phí ẩn"
+    what_to_do: "Niêm yết rõ giá từng hạng mục kèm thời lượng trên Fanpage, Website và tại quầy lễ tân; ngưng ép khách mua thêm gói khi đang làm dịch vụ."
+    how_and_when: "Cập nhật bảng giá minh bạch và quán triệt nhân viên trong vòng 24h."
+    success_metric: "Giảm 50% khiếu nại về chi phí phát sinh hoặc tư vấn chèo kéo trong 14 ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+  - rule_id: "SV_04"
+    aspect: "CUSTOMER_SERVICE"
+    trigger: "TOP_PAIN"
+    action_type: "CUSTOMER_CARE"
+    is_marketing: true
+    title: "Chủ động gọi/nhắn thăm hỏi sau dịch vụ 24h và xử lý bảo hành miễn phí"
+    what_to_do: "Thiết lập quy trình CSKH gửi tin nhắn hỏi thăm cảm nhận sau buổi trải nghiệm và mời khách quay lại kiểm tra bổ sung nếu chưa ưng ý."
+    how_and_when: "Triển khai kịch bản chăm sóc hậu dịch vụ trong vòng 24h."
+    success_metric: "Đạt tỷ lệ hài lòng CSKH sau dịch vụ trên 90% trong 14 ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+  - rule_id: "SV_05"
+    aspect: "MATERIAL_DURABILITY"
+    trigger: "STRENGTH"
+    action_type: "CONTENT"
+    is_marketing: true
+    title: "Chia sẻ câu chuyện khách hàng thực tế và hình ảnh quy trình chuyên nghiệp"
+    what_to_do: "Tổng hợp đánh giá tích cực về tay nghề tận tâm để làm bài viết/video giới thiệu đội ngũ và quy trình chuẩn mực trên Facebook/Google Maps/Zalo."
+    how_and_when: "Xuất bản bộ nội dung tin cậy (Social Proof) trong vòng 48h."
+    success_metric: "Tăng lượt đặt lịch hẹn mới từ khách tìm kiếm tự nhiên thêm 20% trong 30 ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+  - rule_id: "SV_06"
+    aspect: "ACCESSIBILITY_DESIGN"
+    trigger: "TOP_PAIN"
+    action_type: "OPS"
+    is_marketing: false
+    title: "Cải thiện trải nghiệm không gian phòng dịch vụ, mùi hương và khu chờ"
+    what_to_do: "Kiểm tra hệ thống điều hòa, tinh dầu dịu nhẹ, âm lượng nhạc nền và bố trí nước uống miễn phí cho khách ngồi chờ."
+    how_and_when: "Rà soát và nâng cấp tiện nghi không gian cơ sở trong vòng 72h."
+    success_metric: "Nâng điểm đánh giá trải nghiệm không gian lên >= 4.7/5 trong 30 ngày."
+    effort: "MEDIUM"
+    impact: "MEDIUM"
+
+  - rule_id: "SV_07"
+    aspect: "WATERPROOF"
+    trigger: "TOP_PAIN"
+    action_type: "OPS"
+    is_marketing: false
+    title: "Công khai quy trình khử khuẩn dụng cụ và thay mới khăn/ga sau mỗi lượt khách"
+    what_to_do: "Bổ sung tem niêm phong dụng cụ đã tiệt trùng và kiểm tra vệ sinh phòng dịch vụ trước khi mời khách vào."
+    how_and_when: "Áp dụng checklist vệ sinh khử khuẩn theo ca trong vòng 24h."
+    success_metric: "Đạt 0 phản hồi tiêu cực về vệ sinh dụng cụ trong 30 ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+  - rule_id: "SV_08"
+    aspect: "FIT_SIZE"
+    trigger: "TOP_PAIN"
+    action_type: "CONTENT"
+    is_marketing: true
+    title: "Xây dựng bảng tư vấn chọn gói dịch vụ phù hợp theo từng nhu cầu"
+    what_to_do: "Soạn hướng dẫn so sánh ngắn gọn các gói dịch vụ để khách hàng dễ chọn đúng lộ trình phù hợp ngân sách và mục tiêu."
+    how_and_when: "Đăng tải bảng so sánh lên Fanpage, Website và tại quầy trong vòng 48h."
+    success_metric: "Tăng tỷ lệ chốt lịch hẹn đúng gói ngay lần tư vấn đầu tiên thêm 15%."
+    effort: "LOW"
+    impact: "MEDIUM"
+
+reply_templates:
+  greeting: "Dạ Cơ sở xin chân thành cảm ơn Quý khách đã tin tưởng trải nghiệm dịch vụ và dành thời gian góp ý."
+  aspect_handlers:
+    WATERPROOF: "Về quy trình vệ sinh và khử khuẩn phòng/dụng cụ, Cơ sở xin tiếp thu nghiêm túc và kiểm tra lại toàn bộ quy chuẩn sạch sẽ ngay lập tức."
+    MATERIAL_DURABILITY: "Về tay nghề chuyên môn và chất lượng thiết bị thực hiện, Cơ sở rất tiếc vì trải nghiệm chưa trọn vẹn và sẵn sàng hỗ trợ kiểm tra bảo hành lại miễn phí."
+    FIT_SIZE: "Về sự phù hợp của gói dịch vụ với nhu cầu cá nhân, Cơ sở xin ghi nhận để đội ngũ tư vấn thăm khám kỹ hơn và điều chỉnh lộ trình linh hoạt cho Quý khách."
+    COMFORT_USABILITY: "Về việc đặt lịch hẹn và thời gian chờ đợi, Cơ sở thành thật xin lỗi vì đã để Quý khách đợi lâu và đang sắp xếp lại khung giờ phục vụ hợp lý hơn."
+    PRICE_VALUE: "Về chi phí và sự minh bạch bảng giá, Cơ sở cam kết báo giá trọn gói rõ ràng trước khi thực hiện và chấn chỉnh ngay việc tư vấn phát sinh."
+    PACKAGING_SHIPPING: "Về khâu đón tiếp, giao nhận kết quả và hậu mãi, Cơ sở xin lỗi vì sự thiếu sót và sẽ chủ động chăm sóc lại Quý khách chu đáo hơn."
+    CUSTOMER_SERVICE: "Về thái độ nhân viên và tư vấn CSKH, Cơ sở chân thành xin lỗi và đã nhắc nhở bộ phận liên quan để phục vụ Quý khách ân cần hơn."
+    ACCESSIBILITY_DESIGN: "Về không gian cơ sở và tiện nghi phòng dịch vụ, Cơ sở cảm ơn góp ý của Quý khách để tối ưu sự thoải mái trong thời gian tới."
+    GENERAL: "Cơ sở đã ghi nhận góp ý của Quý khách và luôn sẵn sàng hỗ trợ qua kênh CSKH chính thức trong vòng 24h ạ."
+  closing: "Rất mong có cơ hội được phục vụ và mang lại trải nghiệm thư giãn, hài lòng nhất cho Quý khách!"
+
+# CreBy: MenBoyBMN

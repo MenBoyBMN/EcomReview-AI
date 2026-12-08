@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   AlertOctagon,
   Clock,
+  Loader2,
 } from 'lucide-react';
 import {
   INSIGHT_KIND_META,
@@ -23,12 +24,18 @@ import {
   EmptyState,
   Collapsible,
   InfoTip,
+  LoadingState,
+  BackendErrorState,
 } from './ui';
 
 export default function InsightsAlertsTab({
   scenarioTag,
   insights = [],
   alerts = [],
+  loading = false,
+  loadError = null,
+  onRetry,
+  userRole = 'owner',
   onRefreshInsights,
   onOpenEvidence,
   showToast,
@@ -81,7 +88,7 @@ export default function InsightsAlertsTab({
       setRunningAnalyze(true);
       const res = await api.runAnalysis({
         scenario_tag: scenarioTag,
-        analyzer_method: 'a1_gemini_v2',
+        analyzer_method: 'auto',
         min_n: 3,
         async_mode: asyncMode,
       });
@@ -136,6 +143,10 @@ export default function InsightsAlertsTab({
     }
   };
 
+  if (!loading && loadError && insights.length === 0 && alerts.length === 0) {
+    return <BackendErrorState message={loadError} onRetry={onRetry || onRefreshInsights} />;
+  }
+
   return (
     <div className="space-y-5">
       {/* Section 1: Early Warning Banner */}
@@ -145,13 +156,22 @@ export default function InsightsAlertsTab({
           title="Cảnh báo phàn nàn tăng đột biến"
           subtitle="Phát hiện các khía cạnh có tỷ lệ chê trong kỳ gần nhất tăng mạnh bất thường so với trung bình các kỳ trước"
           actions={
-            <Badge tone={alerts.length > 0 ? 'danger' : 'success'}>
-              {alerts.length > 0 ? `${alerts.length} cảnh báo cần chú ý` : 'Trạng thái ổn định'}
-            </Badge>
+            loading ? (
+              <Badge tone="neutral">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Đang kiểm tra...</span>
+              </Badge>
+            ) : (
+              <Badge tone={alerts.length > 0 ? 'danger' : 'success'}>
+                {alerts.length > 0 ? `${alerts.length} cảnh báo cần chú ý` : 'Trạng thái ổn định'}
+              </Badge>
+            )
           }
         />
 
-        {alerts.length === 0 ? (
+        {loading ? (
+          <LoadingState compact title="Đang kiểm tra cảnh báo đột biến..." />
+        ) : alerts.length === 0 ? (
           <div className="p-3.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/50 flex items-center gap-2.5 text-sm text-emerald-800 dark:text-emerald-300">
             <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
             <span>
@@ -200,27 +220,33 @@ export default function InsightsAlertsTab({
           title="Các phát hiện quan trọng từ đánh giá khách hàng"
           subtitle="Mọi con số thống kê dưới đây đều được đối chiếu tự động từ cơ sở dữ liệu và gắn kèm đánh giá thật làm bằng chứng"
           actions={
-            <>
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={runningAnalyze}
-                onClick={() => handleRunInsightEngine(false)}
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>{runningAnalyze ? 'Đang cập nhật...' : 'Cập nhật phát hiện'}</span>
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={runningAnalyze}
-                onClick={() => handleRunInsightEngine(true)}
-                title="Chạy ngầm không chặn giao diện"
-              >
-                <Clock className="w-3.5 h-3.5 text-indigo-500" />
-                <span>Chạy ngầm</span>
-              </Button>
-            </>
+            userRole !== 'cskh' && (
+              <>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={runningAnalyze}
+                  onClick={() => handleRunInsightEngine(false)}
+                >
+                  {runningAnalyze ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>{runningAnalyze ? 'Đang cập nhật...' : 'Cập nhật phát hiện'}</span>
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={runningAnalyze}
+                  onClick={() => handleRunInsightEngine(true)}
+                  title="Chạy ngầm không chặn giao diện"
+                >
+                  <Clock className="w-3.5 h-3.5 text-indigo-500" />
+                  <span>Chạy ngầm</span>
+                </Button>
+              </>
+            )
           }
         />
 
@@ -257,7 +283,9 @@ export default function InsightsAlertsTab({
         />
 
         {/* Single-Column Clean Insight Cards */}
-        {filteredInsights.length === 0 ? (
+        {loading ? (
+          <LoadingState title="Đang tải danh sách phát hiện chính..." />
+        ) : filteredInsights.length === 0 ? (
           <EmptyState
             icon={Lightbulb}
             title="Chưa có phát hiện nào trong mục này"

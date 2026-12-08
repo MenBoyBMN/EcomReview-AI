@@ -16,7 +16,7 @@ from ecomreview.db.database import DatabaseManager
 
 class TestOutboundAlerting:
     def test_telegram_and_webhook_dispatch_scrubs_pii_and_deduplicates(self, tmp_path, monkeypatch):
-        db = DatabaseManager(db_path=str(tmp_path / "alerts.db"), db_backend="sqlite")
+        db = DatabaseManager()
         shop = db.create_pilot_shop(
             slug="shop_alert",
             name="Shop Áo Mưa Test",
@@ -86,8 +86,7 @@ class TestOutboundAlerting:
 
     def test_alert_config_test_and_history_endpoints(self, tmp_path, monkeypatch):
         monkeypatch.setenv("ECOMREVIEW_ENV", "development")
-        db_file = tmp_path / "alert_api.db"
-        app = create_app(db_path=str(db_file))
+        app = create_app()
         client = TestClient(app)
 
         mock_resp = MagicMock()
@@ -124,7 +123,7 @@ class TestOutboundAlerting:
         assert r_ack.json()["status"] == "ACK"
 
         # Verify critical reviews filter skips 4-5 star reviews
-        db = DatabaseManager(db_path=str(db_file))
+        db = DatabaseManager()
         out = notify_critical_reviews(
             db,
             "real_shop",
@@ -145,7 +144,7 @@ class TestOutboundAlerting:
     )
     def test_ssrf_blocks_internal_and_insecure_webhook_urls(self, tmp_path, monkeypatch, bad_url):
         monkeypatch.setenv("ECOMREVIEW_ENV", "development")
-        app = create_app(db_path=str(tmp_path / "ssrf.db"))
+        app = create_app()
         client = TestClient(app)
 
         r = client.patch(
@@ -156,6 +155,42 @@ class TestOutboundAlerting:
 
         with pytest.raises(ValueError):
             send_webhook_alert(bad_url, {"ping": True})
+
+    def test_notify_trend_alerts_skips_empty_and_analyze_isolates_alert_errors(
+        self, tmp_path, monkeypatch
+    ):
+        from ecomreview.alerts.notifier import notify_trend_alerts
+
+        monkeypatch.setenv("ECOMREVIEW_ENV", "development")
+        app = create_app()
+        db = DatabaseManager()
+        db.create_pilot_shop(slug="broken_sec_shop", name="Broken Secret Shop")
+        with db.get_connection(read_only=False) as conn:
+            conn.execute(
+                "UPDATE pilot_shops SET webhook_secret = ? WHERE slug = ?",
+                ("enc:v1:corrupted_token_value", "broken_sec_shop"),
+            )
+
+        # Empty alerts list returns immediately without touching encrypted secret
+        assert notify_trend_alerts(db=db, scenario_tag="broken_sec_shop", alerts=[]) == []
+
+        # Even if notify_trend_alerts raises, /api/v1/analyze/run completes successfully
+        def _boom(**kwargs):
+            raise RuntimeError("simulated alert failure")
+
+        monkeypatch.setattr("ecomreview.api.main.notify_trend_alerts", _boom)
+        client = TestClient(app)
+        res = client.post(
+            "/api/v1/analyze/run",
+            json={
+                "scenario_tag": "broken_sec_shop",
+                "analyzer_method": "b1_rule",
+                "min_n": 3,
+                "async_mode": False,
+            },
+        )
+        assert res.status_code == 200
+        assert res.json()["status"] == "completed"
 
 
 # CreBy: MenBoyBMN

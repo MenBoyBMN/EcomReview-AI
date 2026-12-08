@@ -26,6 +26,8 @@ services:
     container_name: ecomreview_redis
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redisdata:/data
     mem_limit: 192m
@@ -50,18 +52,16 @@ services:
       ECOMREVIEW_ENCRYPTION_KEY: "${ECOMREVIEW_ENCRYPTION_KEY:-}"
       ECOMREVIEW_COOKIE_SECURE: "${ECOMREVIEW_COOKIE_SECURE:-false}"
       DEMO_CACHE_MODE: "${DEMO_CACHE_MODE:-true}"
-      ECOMREVIEW_DB_BACKEND: "postgres"
       DATABASE_URL: "postgresql://${POSTGRES_USER:-ecom_user}:${POSTGRES_PASSWORD:-ecom_password}@db:5432/${POSTGRES_DB:-ecomreview}"
       DATABASE_URL_RO: "postgresql://ecom_agent_ro:${POSTGRES_RO_PASSWORD:-agent_readonly_pass}@db:5432/${POSTGRES_DB:-ecomreview}"
       REDIS_URL: "redis://redis:6379/0"
       ECOMREVIEW_API_KEY: "${ECOMREVIEW_API_KEY:-}"
       ECOMREVIEW_CORS_ORIGINS: "${ECOMREVIEW_CORS_ORIGINS:-http://localhost:5173}"
-      ECOMREVIEW_SQLITE_PATH: "/app/data/ecomreview.db"
       ECOMREVIEW_TRACE_DIR: "/app/results/traces"
       ECOMREVIEW_AGENT_LLM: "${ECOMREVIEW_AGENT_LLM:-false}"
       ECOMREVIEW_LLM_ENGINE: "${ECOMREVIEW_LLM_ENGINE:-gemini}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
-      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-2.5-flash}"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-4-hydrogen}"
       GEMINI_MODEL_POOL: "${GEMINI_MODEL_POOL:-}"
     command: sh -c "alembic upgrade head && uvicorn ecomreview.api.main:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-2}"
     ports:
@@ -94,13 +94,12 @@ services:
       ECOMREVIEW_ENV: "${ECOMREVIEW_ENV:-development}"
       ECOMREVIEW_ENCRYPTION_KEY: "${ECOMREVIEW_ENCRYPTION_KEY:-}"
       DEMO_CACHE_MODE: "${DEMO_CACHE_MODE:-true}"
-      ECOMREVIEW_DB_BACKEND: "postgres"
       DATABASE_URL: "postgresql://${POSTGRES_USER:-ecom_user}:${POSTGRES_PASSWORD:-ecom_password}@db:5432/${POSTGRES_DB:-ecomreview}"
       DATABASE_URL_RO: "postgresql://ecom_agent_ro:${POSTGRES_RO_PASSWORD:-agent_readonly_pass}@db:5432/${POSTGRES_DB:-ecomreview}"
       REDIS_URL: "redis://redis:6379/0"
       ECOMREVIEW_LLM_ENGINE: "${ECOMREVIEW_LLM_ENGINE:-gemini}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
-      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-2.5-flash}"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-4-hydrogen}"
       GEMINI_MODEL_POOL: "${GEMINI_MODEL_POOL:-}"
     command:
       [

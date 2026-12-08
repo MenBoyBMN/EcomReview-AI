@@ -13,6 +13,8 @@ REVOKE SELECT ON audit_logs FROM ecom_agent_ro;
 REVOKE SELECT ON refresh_tokens FROM ecom_agent_ro;
 REVOKE SELECT ON shop_marketplace_connections FROM ecom_agent_ro;
 REVOKE SELECT ON tenant_subscriptions FROM ecom_agent_ro;
+REVOKE SELECT ON website_bridge_configs FROM ecom_agent_ro;
+REVOKE SELECT ON user_shop_assignments FROM ecom_agent_ro;
 EOSQL
 fi
 

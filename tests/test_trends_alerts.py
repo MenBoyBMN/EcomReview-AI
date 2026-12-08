@@ -25,7 +25,7 @@ class TestTrendsAndAlerts:
         assert p_id == 1.0
 
     def _seed_trend_db(self, tmp_path):
-        db = DatabaseManager(tmp_path / "test_trends.db")
+        db = DatabaseManager()
         # Baseline month 2026-08: 1/6 negative (16.7%)
         for i in range(6):
             pol = "negative" if i == 0 else "positive"

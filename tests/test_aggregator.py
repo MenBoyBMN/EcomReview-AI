@@ -27,7 +27,7 @@ class TestAggregatorTools:
         assert high_s == 100.0
 
     def test_min_n_threshold_and_stats(self, tmp_path):
-        db = DatabaseManager(tmp_path / "test_agg.db")
+        db = DatabaseManager()
 
         # Insert 6 WATERPROOF reviews (4 neg, 2 pos) and 3 FIT_SIZE reviews (below min_n=5)
         for i in range(6):
@@ -73,7 +73,7 @@ class TestAggregatorTools:
         assert stats[0]["confidence"] == "low"
 
     def test_hidden_complaints_and_platform_gap(self, tmp_path):
-        db = DatabaseManager(tmp_path / "test_gap.db")
+        db = DatabaseManager()
 
         # 5 Shopee reviews on MATERIAL_DURABILITY: 4 negative (80%)
         for i in range(5):

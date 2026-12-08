@@ -15,6 +15,7 @@ import yaml
 
 from ecomreview.agent.insight_engine import ASPECT_VN_LABELS, verify_numbers_in_statement
 from ecomreview.agent.playbook_loader import resolve_playbook_path
+from ecomreview.channels import get_channel_label, has_marketplace_channels
 from ecomreview.llm_provider import get_default_llm_client, is_agent_llm_enabled
 from ecomreview.schemas import (
     MARKETING_ACTION_TYPES,
@@ -58,6 +59,7 @@ class ActionPlanner:
         use_llm: bool | None = None,
         industry: str | None = None,
         brand_voice: dict[str, Any] | None = None,
+        channels: list[str] | None = None,
     ):
         default_rel = Path("knowledge/playbook_aomua.yaml")
         if industry is not None and Path(playbook_path) == default_rel:
@@ -70,6 +72,7 @@ class ActionPlanner:
         self._llm_client = llm_client
         self.use_llm = is_agent_llm_enabled() if use_llm is None else bool(use_llm)
         self.brand_voice: dict[str, Any] = dict(brand_voice or {})
+        self.channels: list[str] = list(channels) if channels else ["shopee", "tiktok"]
         self.last_used_llm: bool = False
         self.playbook_data: dict[str, Any] = {"playbook_rules": [], "guardrails": {}}
         if self.playbook_path.exists():
@@ -91,6 +94,7 @@ class ActionPlanner:
         asp_vn = ASPECT_VN_LABELS.get(aspect, aspect)
 
         if kind == "STRENGTH":
+            ch_labels = ", ".join(get_channel_label(c) for c in self.channels[:3])
             return [
                 {
                     "action_type": "CONTENT",
@@ -98,10 +102,12 @@ class ActionPlanner:
                     "title": f"Khai thác nội dung truyền thông điểm mạnh {asp_vn}",
                     "what_to_do": (
                         f"Tổng hợp các phản hồi tích cực của khách hàng về {asp_vn} "
-                        f"để làm video ngắn và gắn lên đầu trang sản phẩm Shopee/TikTok."
+                        f"để làm bài đăng/video ngắn và đẩy mạnh trên {ch_labels}."
                     ),
                     "how_and_when": "Sản xuất và đăng tải nội dung trong vòng 48h.",
-                    "success_metric": "Tăng tỷ lệ chuyển đổi trang sản phẩm thêm 1.5% sau 14 ngày.",
+                    "success_metric": (
+                        "Tăng tỷ lệ chuyển đổi (CR) hoặc tương tác thêm 1.5% sau 14 ngày."
+                    ),
                     "effort": "LOW",
                     "impact": "HIGH",
                 }
@@ -268,13 +274,23 @@ class ActionPlanner:
             return baseline
 
         baseline_json = [p.model_dump(mode="json") for p in baseline]
+        ch_names = ", ".join(get_channel_label(c) for c in self.channels)
+        policy_note = (
+            "Tuân thủ chặt chính sách sàn TMĐT (không dẫn giao dịch ngoài sàn)."
+            if has_marketplace_channels(self.channels)
+            else (
+                "Doanh nghiệp bán qua kênh riêng/trực tiếp: "
+                "có thể đề xuất chăm sóc qua Zalo OA, Hotline hoặc Fanpage chính thức."
+            )
+        )
         prompt_parts = [
+            f"Kênh kinh doanh đang hoạt động của doanh nghiệp: {ch_names}.\n{policy_note}",
             f"Danh sách Insights đã kiểm thực số liệu:\n"
             f"{json.dumps(compact_insights, ensure_ascii=False, indent=2)}",
             f"Đề xuất tham chiếu từ Playbook:\n"
             f"{json.dumps(baseline_json, ensure_ascii=False, indent=2)}",
             f"Hãy tạo tối đa {max_actions} đề xuất hành động cụ thể, bám sát từng ngữ cảnh "
-            f"và trả về JSON khớp schema ActionPlanBatch.",
+            f"và kênh đang hoạt động, trả về JSON khớp schema ActionPlanBatch.",
         ]
         if self.brand_voice:
             bv_parts = []

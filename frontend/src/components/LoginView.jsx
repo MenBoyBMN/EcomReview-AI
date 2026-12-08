@@ -1,16 +1,15 @@
 import React, { useState } from 'react';
-import { ShieldCheck, Lock, Mail, LogIn, AlertCircle, Store, User, Sparkles } from 'lucide-react';
+import { ShieldCheck, Lock, Mail, LogIn, AlertCircle, Store, User, UserPlus, Loader2 } from 'lucide-react';
 import { api } from '../api/client';
-import { Button } from './ui';
+import { Button, PasswordInput } from './ui';
 
-export default function LoginView({ onLoginSuccess }) {
-  const [mode, setMode] = useState('login'); // 'login' | 'trial'
+export default function LoginView({ onLoginSuccess, onAccountLocked }) {
+  const [mode, setMode] = useState('login'); // 'login' | 'register'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [shopName, setShopName] = useState('');
   const [industry, setIndustry] = useState('raincoat');
-  const [seedSampleData, setSeedSampleData] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -20,14 +19,13 @@ export default function LoginView({ onLoginSuccess }) {
     try {
       setSubmitting(true);
       setError('');
-      if (mode === 'trial') {
-        const res = await api.registerTrial({
+      if (mode === 'register') {
+        const res = await api.registerAccount({
           email: email.trim(),
           password,
           full_name: fullName.trim() || email.trim(),
           shop_name: shopName.trim(),
           industry,
-          seed_sample_data: seedSampleData,
         });
         onLoginSuccess?.(res.user);
       } else {
@@ -35,6 +33,10 @@ export default function LoginView({ onLoginSuccess }) {
         onLoginSuccess?.(res.user);
       }
     } catch (err) {
+      if (err?.isAccountLocked) {
+        onAccountLocked?.(err.lockInfo);
+        return;
+      }
       setError(err.message || 'Xác thực thất bại. Vui lòng kiểm tra thông tin.');
     } finally {
       setSubmitting(false);
@@ -52,9 +54,9 @@ export default function LoginView({ onLoginSuccess }) {
             EcomReview AI — Cổng Vận Hành
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            {mode === 'trial'
-              ? 'Khởi tạo Workspace dùng thử miễn phí 14 ngày trong 1 phút'
-              : 'Đăng nhập bằng tài khoản gian hàng được cấp để truy cập dữ liệu và kế hoạch hành động'}
+            {mode === 'register'
+              ? 'Tạo tài khoản mới với không gian làm việc riêng biệt cho gian hàng của bạn'
+              : 'Đăng nhập bằng tài khoản của bạn để truy cập không gian làm việc riêng'}
           </p>
         </div>
 
@@ -76,16 +78,16 @@ export default function LoginView({ onLoginSuccess }) {
           <button
             type="button"
             onClick={() => {
-              setMode('trial');
+              setMode('register');
               setError('');
             }}
             className={`py-2 rounded-lg transition ${
-              mode === 'trial'
+              mode === 'register'
                 ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-sm'
                 : 'text-slate-500 hover:text-slate-700'
             }`}
           >
-            Dùng thử 14 ngày
+            Đăng ký tài khoản
           </button>
         </div>
 
@@ -97,7 +99,7 @@ export default function LoginView({ onLoginSuccess }) {
         )}
 
         <form onSubmit={handleSubmit} className="space-y-3.5">
-          {mode === 'trial' && (
+          {mode === 'register' && (
             <>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
@@ -125,11 +127,14 @@ export default function LoginView({ onLoginSuccess }) {
                     onChange={(e) => setIndustry(e.target.value)}
                     className="w-full h-10 px-2.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
                   >
-                    <option value="raincoat">Áo mưa & Đồ đi mưa</option>
-                    <option value="fashion">Thời trang & May mặc</option>
-                    <option value="cosmetics">Mỹ phẩm & Chăm sóc da</option>
-                    <option value="home_living">Gia dụng & Đời sống</option>
-                    <option value="electronics">Phụ kiện & Điện tử</option>
+                    <option value="raincoat">Áo mưa &amp; Đồ đi mưa</option>
+                    <option value="fashion">Thời trang &amp; May mặc</option>
+                    <option value="cosmetics">Mỹ phẩm &amp; Chăm sóc da</option>
+                    <option value="home_living">Gia dụng &amp; Đời sống</option>
+                    <option value="electronics">Phụ kiện &amp; Điện tử</option>
+                    <option value="fnb">F&amp;B — Nhà hàng, Quán ăn &amp; Đồ uống</option>
+                    <option value="services">Dịch vụ — Spa, Phòng khám, Giáo dục</option>
+                    <option value="retail">Bán lẻ tổng hợp &amp; Cửa hàng</option>
                   </select>
                 </div>
                 <div>
@@ -182,32 +187,19 @@ export default function LoginView({ onLoginSuccess }) {
               Mật khẩu
             </label>
             <div className="relative">
-              <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
+              <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 z-10 pointer-events-none" />
+              <PasswordInput
                 id="login-password"
-                type="password"
                 required
-                minLength={mode === 'trial' ? 6 : 1}
-                autoComplete={mode === 'trial' ? 'new-password' : 'current-password'}
+                minLength={mode === 'register' ? 6 : 1}
+                autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="w-full h-10 pl-9 pr-3 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="w-full h-10 pl-9 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
             </div>
           </div>
-
-          {mode === 'trial' && (
-            <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={seedSampleData}
-                onChange={(e) => setSeedSampleData(e.target.checked)}
-                className="rounded border-slate-300 text-indigo-600"
-              />
-              <span>Tạo sẵn dữ liệu đánh giá mẫu để trải nghiệm dashboard ngay</span>
-            </label>
-          )}
 
           <Button
             type="submit"
@@ -216,12 +208,18 @@ export default function LoginView({ onLoginSuccess }) {
             disabled={submitting}
             className="w-full justify-center h-10"
           >
-            {mode === 'trial' ? <Sparkles className="w-4 h-4" /> : <LogIn className="w-4 h-4" />}
+            {submitting ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : mode === 'register' ? (
+              <UserPlus className="w-4 h-4" />
+            ) : (
+              <LogIn className="w-4 h-4" />
+            )}
             <span>
               {submitting
                 ? 'Đang xử lý...'
-                : mode === 'trial'
-                ? 'Khởi tạo Workspace Dùng thử'
+                : mode === 'register'
+                ? 'Đăng ký tài khoản'
                 : 'Đăng nhập'}
             </span>
           </Button>

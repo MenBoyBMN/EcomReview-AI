@@ -14,6 +14,26 @@ aspect_labels:
   CUSTOMER_SERVICE: "Bảo hành kỹ thuật & CSKH"
   ACCESSIBILITY_DESIGN: "Thiết kế & Đèn báo"
 
+aspect_descriptions:
+  WATERPROOF: "Khả năng kháng nước/mồ hôi (IPX), không bị chập ẩm khi sử dụng."
+  MATERIAL_DURABILITY: "Chất lượng vỏ, dây cáp, đầu cắm không lỏng lẻo, độ bền pin và linh kiện."
+  FIT_SIZE: "Tương thích cổng cắm/model máy, kích thước ốp/giá đỡ vừa khít thiết bị."
+  COMFORT_USABILITY: "Tốc độ sạc nhanh, độ ổn định Bluetooth/Wifi, độ trễ âm thanh, nhiệt độ khi chạy."
+  PRICE_VALUE: "Hiệu năng thực tế so với tầm giá sản phẩm."
+  PACKAGING_SHIPPING: "Tem seal hộp nguyên vẹn, chống sốc tốt và thời gian giao hàng."
+  CUSTOMER_SERVICE: "Hỗ trợ kiểm tra lỗi kỹ thuật, bảo hành 1 đổi 1 và tư vấn sử dụng."
+  ACCESSIBILITY_DESIGN: "Thiết kế gọn nhẹ, đèn LED báo hiệu, màu sắc hoàn thiện."
+
+aspect_keywords:
+  WATERPROOF: ["kháng nước", "chống nước", "ipx", "ẩm", "mồ hôi", "mưa", "ướt"]
+  MATERIAL_DURABILITY: ["dây", "đầu cắm", "lỏng", "gãy", "bền", "pin", "chai", "vỏ", "hoàn thiện"]
+  FIT_SIZE: ["tương thích", "vừa", "khít", "cổng", "type-c", "kích thước", "size"]
+  COMFORT_USABILITY: ["sạc", "kết nối", "bluetooth", "lag", "chập chờn", "nóng", "nhanh", "tiện"]
+  PRICE_VALUE: ["giá", "tiền", "đắt", "rẻ", "đáng", "hiệu năng"]
+  PACKAGING_SHIPPING: ["hộp", "seal", "đóng gói", "giao", "ship", "móp"]
+  CUSTOMER_SERVICE: ["bảo hành", "kỹ thuật", "lỗi", "đổi", "cskh", "hỗ trợ", "tư vấn"]
+  ACCESSIBILITY_DESIGN: ["thiết kế", "đèn", "màu", "đẹp", "gọn", "kiểu"]
+
 guardrails:
   overclaim_keywords:
     - "chống nước tuyệt đối"

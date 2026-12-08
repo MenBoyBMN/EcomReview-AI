@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from math import erf, sqrt
 from typing import Any
 
+from ecomreview.channels import get_channel_label, normalize_channel
 from ecomreview.db.database import DatabaseManager
 
 
@@ -161,10 +162,18 @@ def get_platform_gap_stats(
     min_n: int = 5,
     db: DatabaseManager | None = None,
 ) -> list[dict[str, Any]]:
-    """Compare negative rates per aspect between Shopee and TikTok Shop (gap >= 20 pp)."""
+    """Compare negative rates per aspect across active channels (gap >= 20 pp)."""
     return [
         {
             "aspect": item["aspect"],
+            "channel_a": item.get("channel_a", "shopee"),
+            "channel_b": item.get("channel_b", "tiktok"),
+            "channel_a_label": item.get("channel_a_label", "Shopee"),
+            "channel_b_label": item.get("channel_b_label", "TikTok Shop"),
+            "channel_a_neg_pct": item.get("channel_a_neg_pct", 0.0),
+            "channel_a_total": item.get("channel_a_total", 0),
+            "channel_b_neg_pct": item.get("channel_b_neg_pct", 0.0),
+            "channel_b_total": item.get("channel_b_total", 0),
             "shopee_neg_pct": item["shopee_neg_pct"],
             "shopee_total": item["shopee_total"],
             "tiktok_neg_pct": item["tiktok_neg_pct"],
@@ -174,7 +183,7 @@ def get_platform_gap_stats(
             "confidence": item["confidence"],
         }
         for item in get_platform_comparison(scenario_tag=scenario_tag, min_n=min_n, db=db)
-        if item["gap_pct"] >= 20.0 and item["higher_platform"] in {"shopee", "tiktok"}
+        if item["gap_pct"] >= 20.0 and item["higher_platform"] not in {"", "equal"}
     ]
 
 
@@ -477,64 +486,118 @@ def get_platform_comparison(
     min_n: int = 5,
     db: DatabaseManager | None = None,
 ) -> list[dict[str, Any]]:
-    """Compare negative sentiment rates between Shopee and TikTok Shop with two-sided z-test.
+    """Compare negative sentiment rates across active channels with two-sided z-test.
 
-    Args:
-        scenario_tag: Target scenario partition.
-        min_n: Minimum opinions count per platform.
-        db: DatabaseManager instance.
-
-    Returns:
-        List of per-aspect comparison metrics including z_score and p_value.
+    Prefers Shopee vs TikTok Shop when both are present, otherwise compares the
+    top two active channels by review volume (or worst-vs-best per aspect).
     """
     db_mgr = db or DatabaseManager()
-    shopee_stats = {
-        s["aspect"]: s
-        for s in get_aspect_sentiment_stats(
-            scenario_tag=scenario_tag, platform="shopee", min_n=min_n, db=db_mgr
-        )
-    }
-    tiktok_stats = {
-        s["aspect"]: s
-        for s in get_aspect_sentiment_stats(
-            scenario_tag=scenario_tag, platform="tiktok", min_n=min_n, db=db_mgr
-        )
-    }
+    with db_mgr.get_connection(read_only=True) as conn:
+        plat_rows = conn.execute(
+            """
+            SELECT
+                LOWER(COALESCE(NULLIF(platform, ''), 'other')) AS plat,
+                COUNT(*) AS cnt
+            FROM reviews
+            WHERE scenario_tag = ?
+            GROUP BY LOWER(COALESCE(NULLIF(platform, ''), 'other'))
+            ORDER BY cnt DESC, plat ASC
+            """,
+            (scenario_tag,),
+        ).fetchall()
 
+    ordered_plats = [str(r["plat"]) for r in plat_rows if str(r["plat"])]
+    if len(ordered_plats) < 2:
+        return []
+
+    stats_by_plat: dict[str, dict[str, dict[str, Any]]] = {}
+    for plat in ordered_plats:
+        stats_by_plat[plat] = {
+            s["aspect"]: s
+            for s in get_aspect_sentiment_stats(
+                scenario_tag=scenario_tag, platform=plat, min_n=min_n, db=db_mgr
+            )
+        }
+
+    all_aspects = sorted({asp for pmap in stats_by_plat.values() for asp in pmap.keys()})
     results: list[dict[str, Any]] = []
-    all_aspects = sorted(set(shopee_stats.keys()) & set(tiktok_stats.keys()))
-
     for asp in all_aspects:
-        sh = shopee_stats[asp]
-        tk = tiktok_stats[asp]
-        sh_neg, sh_tot = sh["neg_count"], sh["total"]
-        tk_neg, tk_tot = tk["neg_count"], tk["total"]
+        present_plats = [p for p in ordered_plats if asp in stats_by_plat[p]]
+        if len(present_plats) < 2:
+            continue
 
-        z, p_val = two_proportion_ztest(sh_neg, sh_tot, tk_neg, tk_tot)
-        diff_pp = round(abs(sh["neg_pct"] - tk["neg_pct"]), 1)
+        if "shopee" in present_plats and "tiktok" in present_plats:
+            ch_a, ch_b = "shopee", "tiktok"
+        else:
+            ranked_by_neg = sorted(
+                present_plats,
+                key=lambda p: (
+                    stats_by_plat[p][asp]["neg_pct"],
+                    stats_by_plat[p][asp]["total"],
+                ),
+                reverse=True,
+            )
+            ch_a, ch_b = ranked_by_neg[0], ranked_by_neg[-1]
+            if ch_a == ch_b:
+                continue
+
+        sa_stat = stats_by_plat[ch_a][asp]
+        sb_stat = stats_by_plat[ch_b][asp]
+        a_neg, a_tot = sa_stat["neg_count"], sa_stat["total"]
+        b_neg, b_tot = sb_stat["neg_count"], sb_stat["total"]
+
+        z, p_val = two_proportion_ztest(a_neg, a_tot, b_neg, b_tot)
+        diff_pp = round(abs(sa_stat["neg_pct"] - sb_stat["neg_pct"]), 1)
         higher = (
-            "shopee"
-            if sh["neg_pct"] > tk["neg_pct"]
-            else "tiktok"
-            if tk["neg_pct"] > sh["neg_pct"]
+            ch_a
+            if sa_stat["neg_pct"] > sb_stat["neg_pct"]
+            else ch_b
+            if sb_stat["neg_pct"] > sa_stat["neg_pct"]
             else "equal"
         )
+
+        channels_map = {
+            p: {
+                "label": get_channel_label(p),
+                "neg_count": stats_by_plat[p][asp]["neg_count"],
+                "total": stats_by_plat[p][asp]["total"],
+                "neg_pct": stats_by_plat[p][asp]["neg_pct"],
+                "ci_95": [
+                    stats_by_plat[p][asp]["wilson_ci_low"],
+                    stats_by_plat[p][asp]["wilson_ci_high"],
+                ],
+            }
+            for p in present_plats
+        }
+        sh = stats_by_plat.get("shopee", {}).get(asp)
+        tk = stats_by_plat.get("tiktok", {}).get(asp)
 
         results.append(
             {
                 "aspect": asp,
-                "shopee_neg_pct": sh["neg_pct"],
-                "shopee_total": sh_tot,
-                "shopee_ci_95": [sh["wilson_ci_low"], sh["wilson_ci_high"]],
-                "tiktok_neg_pct": tk["neg_pct"],
-                "tiktok_total": tk_tot,
-                "tiktok_ci_95": [tk["wilson_ci_low"], tk["wilson_ci_high"]],
+                "channel_a": ch_a,
+                "channel_b": ch_b,
+                "channel_a_label": get_channel_label(ch_a),
+                "channel_b_label": get_channel_label(ch_b),
+                "channel_a_neg_pct": sa_stat["neg_pct"],
+                "channel_a_total": a_tot,
+                "channel_a_ci_95": [sa_stat["wilson_ci_low"], sa_stat["wilson_ci_high"]],
+                "channel_b_neg_pct": sb_stat["neg_pct"],
+                "channel_b_total": b_tot,
+                "channel_b_ci_95": [sb_stat["wilson_ci_low"], sb_stat["wilson_ci_high"]],
+                "channels": channels_map,
+                "shopee_neg_pct": sh["neg_pct"] if sh else 0.0,
+                "shopee_total": sh["total"] if sh else 0,
+                "shopee_ci_95": ([sh["wilson_ci_low"], sh["wilson_ci_high"]] if sh else [0.0, 0.0]),
+                "tiktok_neg_pct": tk["neg_pct"] if tk else 0.0,
+                "tiktok_total": tk["total"] if tk else 0,
+                "tiktok_ci_95": ([tk["wilson_ci_low"], tk["wilson_ci_high"]] if tk else [0.0, 0.0]),
                 "gap_pct": diff_pp,
                 "higher_platform": higher,
                 "z_score": z,
                 "p_value": p_val,
                 "significant": bool(p_val < 0.05),
-                "confidence": _confidence_tier(min(sh_tot, tk_tot)),
+                "confidence": _confidence_tier(min(a_tot, b_tot)),
             }
         )
 
@@ -728,6 +791,7 @@ def get_sku_variation_stats(
                 r.product AS product,
                 COALESCE(NULLIF(r.variation, ''), '(Mặc định)') AS variation,
                 COUNT(*) AS total_reviews,
+                COUNT(r.rating) AS rated_reviews,
                 AVG(r.rating) AS avg_rating,
                 SUM(
                     CASE WHEN r.rating <= 2 OR LOWER(COALESCE(r.overall_sentiment, '')) = 'negative'
@@ -782,7 +846,10 @@ def get_sku_variation_stats(
                 "product": prod_s,
                 "variation": var_s,
                 "total_reviews": tot,
-                "avg_rating": round(float(row["avg_rating"] or 0.0), 2),
+                "rated_reviews": int(row["rated_reviews"] or 0),
+                "avg_rating": (
+                    round(float(row["avg_rating"]), 2) if row["avg_rating"] is not None else None
+                ),
                 "negative_reviews": neg,
                 "negative_rate_pct": neg_pct,
                 "wilson_ci_low": ci_low,
@@ -831,6 +898,7 @@ def get_executive_multi_shop_summary(
             SELECT
                 scenario_tag,
                 COUNT(*) AS total_reviews,
+                COUNT(rating) AS rated_reviews,
                 AVG(rating) AS avg_rating,
                 SUM(CASE WHEN overall_sentiment = 'negative' THEN 1 ELSE 0 END) AS neg_reviews,
                 SUM(CASE WHEN platform = 'shopee' THEN 1 ELSE 0 END) AS shopee_reviews,
@@ -845,10 +913,30 @@ def get_executive_multi_shop_summary(
                     CASE WHEN platform = 'tiktok' AND overall_sentiment = 'negative'
                     THEN 1 ELSE 0 END
                 ) AS tiktok_neg,
-                SUM(CASE WHEN rating <= 3 THEN 1 ELSE 0 END) AS low_star_total
+                SUM(
+                    CASE WHEN rating <= 3
+                         OR (rating IS NULL AND LOWER(COALESCE(overall_sentiment, '')) = 'negative')
+                    THEN 1 ELSE 0 END
+                ) AS low_star_total
             FROM reviews
             WHERE scenario_tag IN ({ph})
             GROUP BY scenario_tag
+            """,
+            tuple(unique_slugs),
+        ).fetchall()
+
+        plat_rows = conn.execute(
+            f"""
+            SELECT
+                scenario_tag,
+                LOWER(COALESCE(NULLIF(platform, ''), 'other')) AS plat,
+                COUNT(*) AS cnt,
+                COUNT(rating) AS rated_cnt,
+                AVG(rating) AS avg_rat,
+                SUM(CASE WHEN overall_sentiment = 'negative' THEN 1 ELSE 0 END) AS neg_cnt
+            FROM reviews
+            WHERE scenario_tag IN ({ph})
+            GROUP BY scenario_tag, LOWER(COALESCE(NULLIF(platform, ''), 'other'))
             """,
             tuple(unique_slugs),
         ).fetchall()
@@ -859,7 +947,10 @@ def get_executive_multi_shop_summary(
             FROM reviews r
             JOIN review_replies rr
               ON r.review_id = rr.review_id AND r.scenario_tag = rr.scenario_tag
-            WHERE r.scenario_tag IN ({ph}) AND r.rating <= 3 AND rr.status = 'SENT'
+            WHERE r.scenario_tag IN ({ph})
+              AND (r.rating <= 3
+                   OR (r.rating IS NULL AND LOWER(COALESCE(r.overall_sentiment, '')) = 'negative'))
+              AND rr.status = 'SENT'
             GROUP BY r.scenario_tag
             """,
             tuple(unique_slugs),
@@ -881,25 +972,47 @@ def get_executive_multi_shop_summary(
     sla_by_slug = {str(r["scenario_tag"]): int(r["low_star_replied"] or 0) for r in sla_rows}
     act_by_slug = {str(r["scenario_tag"]): int(r["pending_actions"] or 0) for r in act_rows}
 
+    shop_plat_counts: dict[str, dict[str, int]] = {}
+    ch_acc: dict[str, dict[str, Any]] = {
+        "shopee": {"tot": 0, "rated": 0, "neg": 0, "rat_sum": 0.0},
+        "tiktok": {"tot": 0, "rated": 0, "neg": 0, "rat_sum": 0.0},
+    }
+    for pr in plat_rows:
+        slug_k = str(pr["scenario_tag"])
+        plat_k = normalize_channel(str(pr["plat"]), default="other")
+        cnt = int(pr["cnt"] or 0)
+        rated_c = int(pr["rated_cnt"] or 0)
+        avg_c = float(pr["avg_rat"] or 0.0) if pr["avg_rat"] is not None else 0.0
+        neg_c = int(pr["neg_cnt"] or 0)
+        shop_plat_counts.setdefault(slug_k, {})[plat_k] = (
+            shop_plat_counts.get(slug_k, {}).get(plat_k, 0) + cnt
+        )
+        bucket = ch_acc.setdefault(plat_k, {"tot": 0, "rated": 0, "neg": 0, "rat_sum": 0.0})
+        bucket["tot"] += cnt
+        bucket["rated"] += rated_c
+        bucket["neg"] += neg_c
+        bucket["rat_sum"] += avg_c * rated_c
+
     shops_out: list[dict[str, Any]] = []
     tot_reviews_all = 0
+    tot_rated_all = 0
     tot_neg_all = 0
     weighted_rating_sum = 0.0
     tot_low_star_all = 0
     tot_low_replied_all = 0
     tot_pending_act_all = 0
 
-    ch_acc = {
-        "shopee": {"tot": 0, "neg": 0, "rat_sum": 0.0},
-        "tiktok": {"tot": 0, "neg": 0, "rat_sum": 0.0},
-    }
-
     for slug in unique_slugs:
         row = rev_by_slug.get(slug)
         meta = meta_map.get(slug) or {}
         tot = int(row["total_reviews"] or 0) if row else 0
+        rated = int(row["rated_reviews"] or 0) if row else 0
         neg = int(row["neg_reviews"] or 0) if row else 0
-        avg_r = round(float(row["avg_rating"] or 0.0), 2) if row and row["avg_rating"] else 0.0
+        avg_r: float | None = (
+            round(float(row["avg_rating"]), 2)
+            if row and row["avg_rating"] is not None and rated > 0
+            else None
+        )
         neg_pct = round((neg / tot) * 100.0, 1) if tot > 0 else 0.0
         ci_low, ci_high = wilson_ci_pct(neg, tot)
 
@@ -932,13 +1045,11 @@ def get_executive_multi_shop_summary(
         top_pain = str(pain_asps[0]["aspect"]) if pain_asps else None
 
         if tot > 0:
-            health_score = round(
-                max(
-                    0.0,
-                    min(100.0, (avg_r / 5.0) * 60.0 + (100.0 - neg_pct) * 0.25 + sla_pct * 0.15),
-                ),
-                1,
-            )
+            if avg_r is not None:
+                raw_score = (avg_r / 5.0) * 60.0 + (100.0 - neg_pct) * 0.25 + sla_pct * 0.15
+            else:
+                raw_score = (100.0 - neg_pct) * 0.75 + sla_pct * 0.25
+            health_score = round(max(0.0, min(100.0, raw_score)), 1)
         else:
             health_score = 100.0
 
@@ -948,10 +1059,12 @@ def get_executive_multi_shop_summary(
                 "name": str(meta.get("name") or slug),
                 "industry": str(meta.get("industry") or "raincoat"),
                 "total_reviews": tot,
+                "rated_reviews": rated,
                 "avg_rating": avg_r,
                 "negative_reviews": neg,
                 "negative_rate_pct": neg_pct,
                 "wilson_ci_95": [ci_low, ci_high],
+                "channel_counts": shop_plat_counts.get(slug, {}),
                 "shopee_reviews": sh_tot,
                 "shopee_avg_rating": sh_avg,
                 "shopee_neg_rate_pct": sh_neg_pct,
@@ -969,23 +1082,26 @@ def get_executive_multi_shop_summary(
         )
 
         tot_reviews_all += tot
+        tot_rated_all += rated
         tot_neg_all += neg
-        weighted_rating_sum += avg_r * tot
+        if avg_r is not None and rated > 0:
+            weighted_rating_sum += avg_r * rated
         tot_low_star_all += low_tot
         tot_low_replied_all += low_rep
         tot_pending_act_all += pending_act
-        ch_acc["shopee"]["tot"] += sh_tot
-        ch_acc["shopee"]["neg"] += sh_neg
-        ch_acc["shopee"]["rat_sum"] += sh_avg * sh_tot
-        ch_acc["tiktok"]["tot"] += tk_tot
-        ch_acc["tiktok"]["neg"] += tk_neg
-        ch_acc["tiktok"]["rat_sum"] += tk_avg * tk_tot
 
     shops_out.sort(
-        key=lambda s: (-s["negative_rate_pct"], s["avg_rating"], -s["total_reviews"], s["slug"])
+        key=lambda s: (
+            -s["negative_rate_pct"],
+            s["avg_rating"] if s["avg_rating"] is not None else 5.0,
+            -s["total_reviews"],
+            s["slug"],
+        )
     )
 
-    port_avg = round(weighted_rating_sum / tot_reviews_all, 2) if tot_reviews_all > 0 else 0.0
+    port_avg: float | None = (
+        round(weighted_rating_sum / tot_rated_all, 2) if tot_rated_all > 0 else None
+    )
     port_neg_pct = round((tot_neg_all / tot_reviews_all) * 100.0, 1) if tot_reviews_all > 0 else 0.0
     port_sla_pct = (
         round((tot_low_replied_all / tot_low_star_all) * 100.0, 1)
@@ -996,9 +1112,12 @@ def get_executive_multi_shop_summary(
     channel_summary = {}
     for ch_name, acc in ch_acc.items():
         ctot = acc["tot"]
+        crated = acc["rated"]
         channel_summary[ch_name] = {
+            "label": get_channel_label(ch_name),
             "reviews": ctot,
-            "avg_rating": round(acc["rat_sum"] / ctot, 2) if ctot > 0 else 0.0,
+            "rated_reviews": crated,
+            "avg_rating": round(acc["rat_sum"] / crated, 2) if crated > 0 else None,
             "neg_rate_pct": round((acc["neg"] / ctot) * 100.0, 1) if ctot > 0 else 0.0,
         }
 
@@ -1006,6 +1125,7 @@ def get_executive_multi_shop_summary(
         "portfolio": {
             "total_shops": len(shops_out),
             "total_reviews": tot_reviews_all,
+            "portfolio_rated_reviews": tot_rated_all,
             "portfolio_avg_rating": port_avg,
             "portfolio_neg_rate_pct": port_neg_pct,
             "portfolio_cskh_sla_pct": port_sla_pct,

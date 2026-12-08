@@ -18,7 +18,7 @@ class TestImpactAndReporting:
         assert _safe_cell(12345) == 12345
 
     def _seed_reporting_db(self, tmp_path):
-        db = DatabaseManager(tmp_path / "test_reporting.db")
+        db = DatabaseManager()
         for i in range(6):
             pol = "negative" if i < 3 else "positive"
             db.upsert_review_and_opinions(
@@ -59,7 +59,7 @@ class TestImpactAndReporting:
 
     def test_get_action_impact_handles_missing_or_insufficient_data(self, tmp_path):
         """Verify get_action_impact reports insufficient_data gracefully."""
-        db = DatabaseManager(tmp_path / "test_impact_missing.db")
+        db = DatabaseManager()
         res = get_action_impact(action_id=999999, db=db)
         assert res["status"] == "action_not_found"
 

@@ -14,7 +14,10 @@ services:
   api:
     environment:
       OLLAMA_BASE_URL: "http://ollama:11434"
-      OLLAMA_MODEL: "qwen2.5:7b"
+      OLLAMA_MODEL: "qwen3:4b"
+      OLLAMA_THINK: "false"
+      OLLAMA_NUM_CTX: "2048"
+      OLLAMA_ANALYSIS_WORKERS: "1"
 
 volumes:
   ollama_data:

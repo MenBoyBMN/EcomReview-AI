@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import sqlite3
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import psycopg
 from alembic.config import Config
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
@@ -34,9 +35,7 @@ def _setup_oauth_app(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("TIKTOK_APP_KEY", "ttk_app_key_123")
     monkeypatch.setenv("TIKTOK_APP_SECRET", "ttk_app_secret_456")
     monkeypatch.delenv("ECOMREVIEW_API_KEY", raising=False)
-
-    db_file = tmp_path / "oauth_shops.db"
-    db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+    db = DatabaseManager()
     db.create_pilot_shop(slug="shop_alpha", name="Shop Alpha")
     db.upsert_user(
         email="owner@alpha.vn",
@@ -45,33 +44,34 @@ def _setup_oauth_app(tmp_path: Path, monkeypatch):
         role="owner",
         allowed_shops=["shop_alpha"],
     )
-    app = create_app(db_path=str(db_file))
-    return app, db, db_file
+    app = create_app()
+    return app, db, tmp_path / "dummy.db"
 
 
 class TestMarketplaceOAuth:
-    def test_alembic_0004_creates_marketplace_table_and_reply_sync_columns(
-        self, tmp_path, monkeypatch
-    ):
-        db_file = tmp_path / "alembic_0004.db"
-        monkeypatch.setenv("ECOMREVIEW_DB_BACKEND", "sqlite")
-        monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
-
+    def test_alembic_0004_creates_marketplace_table_and_reply_sync_columns(self):
+        pg_url = os.environ["DATABASE_URL"]
+        sa_url = pg_url.replace("postgresql://", "postgresql+psycopg://", 1)
         repo_root = Path(__file__).resolve().parents[1]
         cfg = Config(str(repo_root / "alembic.ini"))
         cfg.set_main_option("script_location", str(repo_root / "alembic"))
-        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file.as_posix()}")
+        cfg.set_main_option("sqlalchemy.url", sa_url)
         command.upgrade(cfg, "head")
 
-        with sqlite3.connect(db_file) as conn:
+        db = DatabaseManager()
+        with db.get_connection(read_only=False) as conn:
             tables = {
-                r[0]
+                r["table_name"]
                 for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
                 ).fetchall()
             }
             reply_cols = {
-                r[1] for r in conn.execute("PRAGMA table_info(review_replies)").fetchall()
+                r["column_name"]
+                for r in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'review_replies'"
+                ).fetchall()
             }
 
         assert "shop_marketplace_connections" in tables
@@ -159,8 +159,8 @@ class TestMarketplaceOAuth:
         assert r_cb_ttk.status_code == 200
         assert r_cb_ttk.json()["connection"]["external_shop_id"] == "cipher_77"
 
-        # Verify raw SQLite stores ciphertext, never plaintext tokens
-        with sqlite3.connect(db_file) as raw_conn:
+        # Verify raw PostgreSQL stores ciphertext, never plaintext tokens
+        with psycopg.connect(os.environ["DATABASE_URL"]) as raw_conn:
             rows = raw_conn.execute(
                 "SELECT platform, access_token, refresh_token FROM shop_marketplace_connections"
             ).fetchall()
@@ -214,6 +214,73 @@ class TestMarketplaceOAuth:
         assert persisted is not None
         assert persisted["access_token"] == "fresh_access_tok_999"
         assert persisted["refresh_token"] == "fresh_refresh_tok_999"
+
+    def test_tiktok_oauth_callback_fetches_shop_cipher_and_returns_html_for_browser(
+        self, tmp_path, monkeypatch
+    ):
+        app, _, _ = _setup_oauth_app(tmp_path, monkeypatch)
+        client = TestClient(app, base_url="https://testserver")
+        client.post(
+            "/api/v1/auth/login",
+            json={"email": "owner@alpha.vn", "password": "OwnerPass123!"},
+        )
+
+        r_auth_ttk = client.post(
+            "/api/v1/shops/shop_alpha/connectors/tiktok/authorize",
+            json={
+                "redirect_url": "https://clothing-similarly-delicacy.ngrok-free.dev/api/v1/integrations/oauth/tiktok/callback"
+            },
+        )
+        assert r_auth_ttk.status_code == 200
+        ttk_state = r_auth_ttk.json()["state"]
+
+        def _fake_ttk_get(url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            if "/api/v2/token/get" in url:
+                resp.json.return_value = {
+                    "code": 0,
+                    "data": {
+                        "access_token": "ttk_live_access_secret_03",
+                        "refresh_token": "ttk_live_refresh_secret_03",
+                        "open_id": "ttk_open_fallback",
+                        "access_token_expire_in": 2000000000,
+                    },
+                }
+            elif "/authorization/202309/shops" in url:
+                resp.json.return_value = {
+                    "code": 0,
+                    "data": {
+                        "shops": [
+                            {
+                                "id": "749100112233",
+                                "cipher": "ROW_REAL_CIPHER_XYZ",
+                                "name": "Cua Hang Ao Mua Chinh Hang",
+                            }
+                        ]
+                    },
+                }
+            else:
+                raise AssertionError(f"Unexpected URL: {url}")
+            return resp
+
+        monkeypatch.setattr("ecomreview.connectors.tiktok.requests.get", _fake_ttk_get)
+
+        r_cb = client.get(
+            f"/api/v1/integrations/oauth/tiktok/callback?code=ttk_auth_code_99&state={ttk_state}",
+            headers={"Accept": "text/html,application/xhtml+xml"},
+        )
+        assert r_cb.status_code == 200
+        assert "text/html" in r_cb.headers.get("content-type", "")
+        assert "ROW_REAL_CIPHER_XYZ" in r_cb.text
+        assert "Cua Hang Ao Mua Chinh Hang" in r_cb.text
+        assert "ecomreview:oauth-connected" in r_cb.text
+
+        r_list = client.get("/api/v1/shops/shop_alpha/connectors")
+        assert r_list.status_code == 200
+        ttk_conn = r_list.json()["platforms"]["tiktok"]
+        assert ttk_conn["external_shop_id"] == "ROW_REAL_CIPHER_XYZ"
+        assert ttk_conn["shop_name"] == "Cua Hang Ao Mua Chinh Hang"
 
 
 # CreBy: MenBoyBMN

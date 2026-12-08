@@ -10,6 +10,7 @@ from typing import Any
 import yaml
 
 from ecomreview.agent.playbook_loader import load_shop_playbook
+from ecomreview.channels import is_marketplace_channel, normalize_channel, normalize_shop_type
 from ecomreview.db.database import DatabaseManager
 from ecomreview.schemas import ReplyDraft, ReplyGuardrailReport
 from ecomreview.security import EMAIL_RE, LINK_RE, PHONE_RE, wrap_untrusted_review
@@ -49,6 +50,78 @@ ASPECT_SHORT_PHRASES: dict[str, str] = {
     "GENERAL": "trải nghiệm chung",
 }
 
+VALID_REPLY_INTENTS: tuple[str, ...] = (
+    "general",
+    "apologize_exchange",
+    "guide_fix",
+    "thank_you",
+)
+
+
+def _match_subissue_handler(
+    aspect: str,
+    evidence_blob: str,
+    intent: str,
+    *,
+    industry: str = "raincoat",
+    platform: str | None = None,
+) -> str | None:
+    """Return a targeted G1-G6 compliant response snippet matching specific complaint details."""
+    if industry != "raincoat":
+        return None
+    channel_phrase = (
+        "Chat sàn" if is_marketplace_channel(platform) else "kênh CSKH chính thức của Shop"
+    )
+    ev = evidence_blob.lower()
+    if aspect in {"MATERIAL_DURABILITY", "COMFORT_USABILITY"} and any(
+        kw in ev for kw in ("mùi", "mui", "nồng", "nong", "hôi", "hoi", "nhựa", "nhua")
+    ):
+        base = (
+            "Về mùi nhựa mới của chất liệu vải khi vừa mở túi, "
+            "Shop khuyên Quý khách phơi ở nơi thoáng mát 1–2 ngày để mùi bay hết tự nhiên ạ."
+        )
+        if intent == "apologize_exchange":
+            return (
+                f"{base} Nếu vẫn cảm thấy bất tiện, Quý khách nhắn qua {channel_phrase} "
+                "để Shop hỗ trợ đổi sản phẩm khác nhé ạ."
+            )
+        return base
+    if aspect == "MATERIAL_DURABILITY" and any(
+        kw in ev
+        for kw in ("khóa", "khoa", "kéo", "keo", "nút", "nut", "cúc", "cuc", "rách", "rach")
+    ):
+        return (
+            "Về tình trạng khóa kéo/nút bấm hoặc chất liệu vải bị lỗi gia công, "
+            "Shop chân thành xin lỗi và sẵn sàng hỗ trợ đổi mới 1-1 "
+            f"ngay qua {channel_phrase} ạ."
+        )
+    if aspect == "WATERPROOF" and any(
+        kw in ev
+        for kw in ("đường may", "duong may", "ép nhiệt", "ep nhiet", "cổ", "co", "nẹp", "nep")
+    ):
+        return (
+            "Về tình trạng nước thấm qua đường may/nẹp áo khi đi mưa lớn, "
+            "Shop rất lấy làm tiếc và xin hỗ trợ kiểm tra bảo hành đổi mới 1-1 "
+            f"qua {channel_phrase} ạ."
+        )
+    if aspect == "FIT_SIZE" and any(
+        kw in ev for kw in ("chật", "chat", "ngắn", "ngan", "rộng", "rong", "balo", "nhỏ", "nho")
+    ):
+        return (
+            "Về kích cỡ size chưa thật sự vừa vặn khi mặc hoặc trùm balo, "
+            f"Quý khách nhắn giúp Shop chiều cao/cân nặng qua {channel_phrase} "
+            "để Shop hỗ trợ đổi size phù hợp ạ."
+        )
+    if aspect == "PACKAGING_SHIPPING" and any(
+        kw in ev for kw in ("rách", "rach", "móp", "mop", "hộp", "hop", "túi", "tui", "vỡ", "vo")
+    ):
+        return (
+            "Về bao bì đóng gói bị ảnh hưởng trong lúc vận chuyển, "
+            "Shop chân thành xin lỗi và sẽ hỗ trợ kiểm tra đổi sản phẩm "
+            "nếu hàng bên trong bị lỗi ạ."
+        )
+    return None
+
 
 def load_playbook(playbook_path: str | Path = DEFAULT_PLAYBOOK_PATH) -> dict[str, Any]:
     """Load playbook YAML configuration."""
@@ -66,12 +139,13 @@ def check_reply_guardrails(
     negative_aspects: list[str] | None = None,
     playbook_path: str | Path = DEFAULT_PLAYBOOK_PATH,
     extra_overclaim_keywords: list[str] | None = None,
+    platform: str | None = None,
 ) -> ReplyGuardrailReport:
     """Verify customer service reply against 6 strict safety guardrails.
 
     G1: No Overclaiming ("chống thấm 100%", etc.)
-    G2: Platform Policy Compliance (no review bribery, no off-platform payments/Zalo)
-    G3: PII & Link Safety (no phones, emails, or links)
+    G2: Platform Policy Compliance (no review bribery; off-platform rules for marketplaces)
+    G3: PII & Link Safety (strict on marketplace channels; relaxed for owned/direct channels)
     G4: Length bounds (40 <= chars <= 600)
     G5: Negative aspect coverage (addresses customer concerns)
     G6: No unauthorized monetary promises
@@ -81,6 +155,7 @@ def check_reply_guardrails(
     text_lower = text_clean.lower()
     playbook = load_playbook(playbook_path)
     guardrails = playbook.get("guardrails", {})
+    strict_marketplace = is_marketplace_channel(platform)
 
     # G1: No Overclaiming
     overclaim_kws = list(
@@ -106,33 +181,40 @@ def check_reply_guardrails(
             violations.append(f"G1 (Overclaim): Chứa cụm từ cam kết quá mức '{kw}'.")
 
     # G2: Platform Policy Compliance
-    default_prohibited = [
+    bribery_kws = [
         "tặng tiền đổi 5 sao",
         "hoàn tiền nếu đánh giá 5 sao",
         "xóa đánh giá 1 sao",
+    ]
+    offplatform_kws = [
         "chuyển khoản ngoài sàn",
         "zalo cá nhân",
     ]
-    prohibited_kws = list(default_prohibited)
+    prohibited_kws = list(bribery_kws) + (list(offplatform_kws) if strict_marketplace else [])
     existing_prohibited_lower = {k.lower() for k in prohibited_kws}
+    offplatform_markers = ("ngoài sàn", "zalo", "chuyển khoản")
     for kw in guardrails.get("prohibited_policy_keywords", []):
         kw_s = str(kw)
-        if kw_s.lower() not in existing_prohibited_lower:
+        kw_low = kw_s.lower()
+        if not strict_marketplace and any(m in kw_low for m in offplatform_markers):
+            continue
+        if kw_low not in existing_prohibited_lower:
             prohibited_kws.append(kw_s)
-            existing_prohibited_lower.add(kw_s.lower())
+            existing_prohibited_lower.add(kw_low)
     for kw in prohibited_kws:
         if kw.lower() in text_lower:
             violations.append(
-                f"G2 (Platform Policy): Chứa điều khoản vi phạm chính sách sàn '{kw}'."
+                f"G2 (Platform Policy): Chứa điều khoản vi phạm chính sách kênh '{kw}'."
             )
 
-    # G3: PII & External Links
-    if PHONE_RE.search(text_clean):
-        violations.append("G3 (PII Leak): Chứa số điện thoại cá nhân trong phản hồi.")
-    if EMAIL_RE.search(text_clean):
-        violations.append("G3 (PII Leak): Chứa địa chỉ email trong phản hồi.")
-    if LINK_RE.search(text_clean):
-        violations.append("G3 (External Link): Chứa đường dẫn liên kết ngoài sàn.")
+    # G3: PII & External Links (strict on marketplaces; owned/direct channels allow official links)
+    if strict_marketplace:
+        if PHONE_RE.search(text_clean):
+            violations.append("G3 (PII Leak): Chứa số điện thoại cá nhân trong phản hồi.")
+        if EMAIL_RE.search(text_clean):
+            violations.append("G3 (PII Leak): Chứa địa chỉ email trong phản hồi.")
+        if LINK_RE.search(text_clean):
+            violations.append("G3 (External Link): Chứa đường dẫn liên kết ngoài sàn.")
 
     # G4: Length bounds
     if len(text_clean) < 40 or len(text_clean) > 600:
@@ -143,9 +225,12 @@ def check_reply_guardrails(
 
     # G5: Negative Aspect Coverage
     if negative_aspects:
+        pb_aspect_kws = playbook.get("aspect_keywords") or {}
         unaddressed = []
         for asp in negative_aspects:
-            kws = ASPECT_KEYWORDS.get(asp, [asp.lower()])
+            base_kws = list(ASPECT_KEYWORDS.get(asp, [asp.lower()]))
+            extra_kws = [str(k).lower() for k in (pb_aspect_kws.get(asp) or []) if str(k).strip()]
+            kws = list(dict.fromkeys(base_kws + extra_kws))
             if not any(k in text_lower for k in kws):
                 unaddressed.append(asp)
         if unaddressed:
@@ -168,43 +253,65 @@ def build_template_reply(
     review_id: str = "",
     playbook_path: str | Path = DEFAULT_PLAYBOOK_PATH,
     brand_voice: dict[str, Any] | None = None,
+    negative_evidences: list[tuple[str, str]] | None = None,
+    intent: str = "general",
+    platform: str | None = None,
 ) -> str:
     """Deterministically assemble an empathetic, policy-compliant reply from playbook templates."""
     playbook = load_playbook(playbook_path)
+    pb_industry = str(playbook.get("industry") or "raincoat")
     templates = playbook.get("reply_templates", {})
     greeting = templates.get(
         "greeting",
-        "Dạ Shop Áo Mưa xin chân thành cảm ơn Quý khách đã gửi phản hồi cho đơn hàng.",
+        "Dạ Shop xin chân thành cảm ơn Quý khách đã gửi phản hồi cho đơn hàng.",
     )
     bv = dict(brand_voice or {})
     sig = str(bv.get("shop_signature") or "").strip()
-    if sig and not any(rx.search(sig) for rx in (PHONE_RE, EMAIL_RE, LINK_RE)):
+    strict_mp = is_marketplace_channel(platform)
+    if sig and (not strict_mp or not any(rx.search(sig) for rx in (PHONE_RE, EMAIL_RE, LINK_RE))):
         greeting = f"Dạ {sig} xin chân thành cảm ơn Quý khách đã tin tưởng ủng hộ sản phẩm."
     closing = templates.get(
         "closing",
-        "Shop chúc Quý khách luôn có những chuyến đi bình an và an tâm trong mùa mưa này ạ!",
+        "Shop chúc Quý khách luôn có những trải nghiệm hài lòng nhất ạ!",
     )
     return_policy = str(bv.get("return_policy") or "").strip()
     if (
         return_policy
         and len(return_policy) <= 140
-        and not any(
-            rx.search(return_policy) for rx in (PHONE_RE, EMAIL_RE, LINK_RE, MONEY_PROMISE_RE)
+        and not MONEY_PROMISE_RE.search(return_policy)
+        and (
+            not strict_mp
+            or not any(rx.search(return_policy) for rx in (PHONE_RE, EMAIL_RE, LINK_RE))
         )
     ):
         closing = f"{return_policy.rstrip('.')}. {closing}".strip()
     handlers = templates.get("aspect_handlers", {})
+
+    norm_intent = intent.strip().lower() if intent else "general"
+    if norm_intent not in VALID_REPLY_INTENTS:
+        norm_intent = "general"
+
+    if not negative_aspects and norm_intent == "thank_you":
+        return build_five_star_reply(review_id or "0")
+
+    evidence_by_aspect: dict[str, list[str]] = {}
+    for asp, ev in negative_evidences or []:
+        evidence_by_aspect.setdefault(str(asp), []).append(str(ev))
 
     body_sentences: list[str] = []
     chosen_aspects: list[str] = []
     skipped_aspects: list[str] = []
     if negative_aspects:
         for asp in negative_aspects:
-            if asp in handlers and handlers[asp] not in body_sentences:
-                joined_body = " ".join(body_sentences + [handlers[asp]])
+            ev_blob = " ".join(evidence_by_aspect.get(asp, []))
+            handler_text = _match_subissue_handler(
+                asp, ev_blob, norm_intent, industry=pb_industry, platform=platform
+            ) or handlers.get(asp)
+            if handler_text and handler_text not in body_sentences:
+                joined_body = " ".join(body_sentences + [handler_text])
                 cand_text = f"{greeting} {joined_body} {closing}".strip()
                 if len(cand_text) <= 580:
-                    body_sentences.append(handlers[asp])
+                    body_sentences.append(handler_text)
                     chosen_aspects.append(asp)
                 else:
                     skipped_aspects.append(asp)
@@ -229,11 +336,14 @@ def build_template_reply(
             skipped_aspects.insert(0, chosen_aspects.pop())
 
     if not body_sentences:
+        fallback_channel = (
+            "qua cổng Chat chính thức của sàn" if strict_mp else "qua kênh CSKH chính thức"
+        )
         body_sentences.append(
             handlers.get(
                 "GENERAL",
-                "Shop đã ghi nhận phản hồi và luôn sẵn sàng hỗ trợ Quý khách "
-                "qua cổng Chat chính thức của sàn trong vòng 24h.",
+                f"Shop đã ghi nhận phản hồi và luôn sẵn sàng hỗ trợ Quý khách "
+                f"{fallback_channel} trong vòng 24h.",
             )
         )
 
@@ -250,6 +360,7 @@ def generate_customer_reply(
     db: DatabaseManager | None = None,
     playbook_path: str | Path = DEFAULT_PLAYBOOK_PATH,
     llm_client: Any | None = None,
+    intent: str = "general",
 ) -> dict[str, Any]:
     """Generate and verify customer service reply draft for a given review."""
     db_mgr = db or DatabaseManager()
@@ -262,14 +373,41 @@ def generate_customer_reply(
             return {"status": "error", "message": f"Review {review_id} not found."}
 
         op_rows = conn.execute(
-            "SELECT aspect, polarity FROM opinions WHERE review_id = ? AND scenario_tag = ?",
+            "SELECT aspect, polarity, evidence FROM opinions "
+            "WHERE review_id = ? AND scenario_tag = ?",
             (review_id, scenario_tag),
         ).fetchall()
 
-    neg_aspects = [str(o["aspect"]) for o in op_rows if str(o["polarity"]).lower() == "negative"]
+    neg_aspects: list[str] = []
+    neg_evidences: list[tuple[str, str]] = []
+    for o in op_rows:
+        if str(o["polarity"]).lower() == "negative":
+            asp_s = str(o["aspect"])
+            if asp_s not in neg_aspects:
+                neg_aspects.append(asp_s)
+            ev_s = str(o["evidence"] or "").strip()
+            if ev_s:
+                neg_evidences.append((asp_s, ev_s))
+
     raw_text = str(r_row["text_raw"])
-    rating = int(r_row["rating"] or 5)
-    platform = str(r_row["platform"])
+    rating: int | None = int(r_row["rating"]) if r_row["rating"] is not None else None
+    platform = str(r_row["platform"] or "")
+    shop_meta = None
+    try:
+        shop_meta = db_mgr.get_pilot_shop(scenario_tag, include_secret=False)
+    except Exception:
+        shop_meta = None
+    fallback_ch = (
+        normalize_shop_type(shop_meta["shop_type"])
+        if shop_meta and shop_meta.get("shop_type")
+        else "shopee"
+    )
+    eff_channel = normalize_channel(platform, default=fallback_ch)
+    rev_intent_type = str(r_row["intent_type"] if "intent_type" in r_row.keys() else "review")
+    rev_branch = str(r_row["branch_name"] if "branch_name" in r_row.keys() else "").strip()
+    norm_intent = intent.strip().lower() if intent else "general"
+    if norm_intent not in VALID_REPLY_INTENTS:
+        norm_intent = "general"
 
     actual_mode = mode
     reply_text = ""
@@ -307,11 +445,57 @@ def generate_customer_reply(
                 bv_lines.append(f"- Lưu ý CSKH riêng: {brand_voice['cskh_notes']}")
             bv_block = ("\nHồ sơ Brand Voice:\n" + "\n".join(bv_lines)) if bv_lines else ""
 
+            intent_hint_map = {
+                "apologize_exchange": (
+                    "Xin lỗi chân thành và chủ động đề xuất hỗ trợ bảo hành/đổi trả qua Chat sàn."
+                ),
+                "guide_fix": (
+                    "Ưu tiên hướng dẫn cách xử lý/khắc phục thực tế "
+                    "(VD: phơi thoáng giảm mùi, kiểm tra size) kèm hỗ trợ đổi nếu cần."
+                ),
+                "thank_you": "Cảm ơn ngắn gọn, ấm áp và lịch sự.",
+                "general": "Xử lý cân bằng, lịch sự và sát đúng điểm khách nói.",
+            }
+            ev_lines = [f'- {asp}: "{ev[:120]}"' for asp, ev in neg_evidences[:6]]
+            ev_block = (
+                "\nChi tiết khách phàn nàn cần giải đáp trực diện:\n" + "\n".join(ev_lines)
+                if ev_lines
+                else ""
+            )
+
+            channel_guidance_map = {
+                "shopee": (
+                    "Kênh Shopee: Giọng lịch sự, chuẩn mực, TUYỆT ĐỐI không chứa "
+                    "SĐT/email/link ngoài/Zalo; mời khách nhắn qua Shopee Chat."
+                ),
+                "tiktok": (
+                    "Kênh TikTok Shop: Giọng gần gũi, ngắn gọn (nên <= 350 ký tự), "
+                    "TUYỆT ĐỐI không chứa SĐT/email/link ngoài/Zalo; mời qua Tin nhắn TikTok Shop."
+                ),
+                "facebook": (
+                    "Kênh Facebook: Giọng thân thiện, tự nhiên; nếu là bình luận hỏi mua (lead) "
+                    "hãy tư vấn rõ và mời inbox Fanpage; có thể gắn link chính thức nếu cần."
+                ),
+                "website": (
+                    "Kênh Website riêng: Giọng chuyên nghiệp đại diện thương hiệu; "
+                    "có thể đính kèm link hướng dẫn hoặc bảo hành chính thức trên website."
+                ),
+                "offline_store": (
+                    "Kênh Cửa hàng Offline: Viết theo dạng kịch bản lời thoại gọi điện / nhắn "
+                    "Zalo CSKH chân thành (nhắc tên chi nhánh nếu có) mời ghé cửa hàng hỗ trợ."
+                ),
+            }
+            rating_label = f"{rating} sao" if rating is not None else "không kèm sao"
             asp_str = ", ".join(neg_aspects) if neg_aspects else "Không có (đánh giá chung)"
+            branch_note = f"\nChi nhánh cửa hàng: {rev_branch}" if rev_branch else ""
+            social_note = f"\nLoại tương tác: {rev_intent_type}" if rev_intent_type else ""
+            ch_rule = channel_guidance_map.get(eff_channel, channel_guidance_map["shopee"])
             user_prompt = (
-                f"Đánh giá của khách ({platform.upper()}, {rating} sao):\n"
+                f"Đánh giá của khách ({eff_channel.upper()}, {rating_label}):\n"
                 f"{wrap_untrusted_review(raw_text)}\n\n"
-                f"Các khía cạnh bị chê: {asp_str}.{bv_block}\n"
+                f"Các khía cạnh bị chê: {asp_str}.{ev_block}{bv_block}{branch_note}{social_note}\n"
+                f"Quy chuẩn kênh: {ch_rule}\n"
+                f"Định hướng xử lý CSKH chọn: {intent_hint_map[norm_intent]}\n"
                 f"Hãy tạo bản nháp phản hồi CSKH chuẩn mực thỏa mãn các quy tắc G1-G6."
             )
             draft: ReplyDraft = client.generate_structured(
@@ -329,6 +513,7 @@ def generate_customer_reply(
                 neg_aspects,
                 playbook_path=eff_playbook_path,
                 extra_overclaim_keywords=extra_overclaim,
+                platform=eff_channel,
             )
 
             if not report.passed:
@@ -347,6 +532,7 @@ def generate_customer_reply(
                     neg_aspects,
                     playbook_path=eff_playbook_path,
                     extra_overclaim_keywords=extra_overclaim,
+                    platform=eff_channel,
                 )
                 if retry_report.passed:
                     reply_text = retry_draft.reply_text.strip()
@@ -358,7 +544,13 @@ def generate_customer_reply(
                 else:
                     logger.warning("Retry still violated guardrails. Falling back to template.")
                     reply_text = build_template_reply(
-                        neg_aspects, review_id, eff_playbook_path, brand_voice=brand_voice
+                        neg_aspects,
+                        review_id,
+                        eff_playbook_path,
+                        brand_voice=brand_voice,
+                        negative_evidences=neg_evidences,
+                        intent=norm_intent,
+                        platform=eff_channel,
                     )
                     actual_mode = "llm+template_fallback"
                     addressed = list(neg_aspects)
@@ -367,11 +559,18 @@ def generate_customer_reply(
                         neg_aspects,
                         playbook_path=eff_playbook_path,
                         extra_overclaim_keywords=extra_overclaim,
+                        platform=eff_channel,
                     )
         except Exception as e:
             logger.warning("LLM reply generation failed: %s. Using template fallback.", e)
             reply_text = build_template_reply(
-                neg_aspects, review_id, eff_playbook_path, brand_voice=brand_voice
+                neg_aspects,
+                review_id,
+                eff_playbook_path,
+                brand_voice=brand_voice,
+                negative_evidences=neg_evidences,
+                intent=norm_intent,
+                platform=eff_channel,
             )
             actual_mode = "template_fallback"
             addressed = list(neg_aspects)
@@ -380,16 +579,32 @@ def generate_customer_reply(
                 neg_aspects,
                 playbook_path=eff_playbook_path,
                 extra_overclaim_keywords=extra_overclaim,
+                platform=eff_channel,
             )
     else:
         reply_text = build_template_reply(
-            neg_aspects, review_id, eff_playbook_path, brand_voice=brand_voice
+            neg_aspects,
+            review_id,
+            eff_playbook_path,
+            brand_voice=brand_voice,
+            negative_evidences=neg_evidences,
+            intent=norm_intent,
+            platform=eff_channel,
         )
+        if (
+            eff_channel == "offline_store"
+            and rev_branch
+            and rev_branch.lower() not in reply_text.lower()
+        ):
+            branch_prefix = f"[Kịch bản CSKH - {rev_branch}] "
+            if len(branch_prefix) + len(reply_text) <= 600:
+                reply_text = branch_prefix + reply_text
         report = check_reply_guardrails(
             reply_text,
             neg_aspects,
             playbook_path=eff_playbook_path,
             extra_overclaim_keywords=extra_overclaim,
+            platform=eff_channel,
         )
 
     return {
@@ -454,13 +669,13 @@ def auto_reply_eligible_five_star_reviews(
                 }
             ph = ", ".join("?" for _ in clean_ids)
             rows = conn.execute(
-                f"SELECT review_id, product, rating, anomaly_flags "
+                f"SELECT review_id, platform, product, rating, anomaly_flags "
                 f"FROM reviews WHERE scenario_tag = ? AND rating = 5 AND review_id IN ({ph})",
                 (scenario_tag, *clean_ids),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT review_id, product, rating, anomaly_flags "
+                "SELECT review_id, platform, product, rating, anomaly_flags "
                 "FROM reviews WHERE scenario_tag = ? AND rating = 5 "
                 "ORDER BY imported_at DESC LIMIT ?",
                 (scenario_tag, safe_limit * 2),
@@ -491,6 +706,14 @@ def auto_reply_eligible_five_star_reviews(
             (scenario_tag, *cand_ids),
         ).fetchall()
         already_replied = {str(rr["review_id"]) for rr in replied_rows}
+
+        assigned_rows = conn.execute(
+            f"SELECT DISTINCT review_id FROM review_assignments "
+            f"WHERE scenario_tag = ? AND assigned_to_user_id IS NOT NULL "
+            f"AND status <> 'DONE' AND review_id IN ({ph})",
+            (scenario_tag, *cand_ids),
+        ).fetchall()
+        actively_assigned = {str(ar["review_id"]) for ar in assigned_rows}
 
     import json as _json
 
@@ -526,6 +749,7 @@ def auto_reply_eligible_five_star_reviews(
         if (
             rid in neg_rids
             or rid in already_replied
+            or rid in actively_assigned
             or "HIDDEN_COMPLAINT" in flags
             or "SPAM_REPEATED_CHARS" in flags
         ):
@@ -533,11 +757,13 @@ def auto_reply_eligible_five_star_reviews(
             continue
 
         reply_text = build_five_star_reply(rid, product=str(row["product"] or ""))
+        row_plat = str(row["platform"] if "platform" in row.keys() else "").strip() or None
         report = check_reply_guardrails(
             reply_text=reply_text,
             negative_aspects=[],
             playbook_path=eff_playbook_path,
             extra_overclaim_keywords=extra_overclaim,
+            platform=row_plat,
         )
         target_status = "SENT" if report.passed else "DRAFT"
         new_id = db.insert_review_reply(

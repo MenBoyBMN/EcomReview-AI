@@ -78,7 +78,15 @@ class SlidingWindowRateLimiter:
             q.append(now)
 
     def reset(self) -> None:
-        """Clear in-memory buckets (used in tests)."""
+        """Clear in-memory and Redis buckets (used in tests)."""
+        r_client = self._get_redis()
+        if r_client is not None:
+            try:
+                keys = list(r_client.scan_iter("ecomreview:rl:*"))
+                if keys:
+                    r_client.delete(*keys)
+            except Exception:
+                pass
         with self._lock:
             self._buckets.clear()
 
@@ -114,7 +122,15 @@ class WebhookReplayGuard:
             return True
 
     def reset(self) -> None:
-        """Clear in-memory replay cache (used in tests)."""
+        """Clear in-memory and Redis replay cache (used in tests)."""
+        r_client = rate_limiter._get_redis()
+        if r_client is not None:
+            try:
+                keys = list(r_client.scan_iter("ecomreview:wh_replay:*"))
+                if keys:
+                    r_client.delete(*keys)
+            except Exception:
+                pass
         with self._lock:
             self._seen.clear()
 
@@ -208,7 +224,17 @@ class AccountLockoutGuard:
             self._locked_until.pop(key, None)
 
     def reset(self) -> None:
-        """Clear all in-memory lockout state (used in tests)."""
+        """Clear all in-memory and Redis lockout state (used in tests)."""
+        r_client = rate_limiter._get_redis()
+        if r_client is not None:
+            try:
+                keys = list(r_client.scan_iter("ecomreview:fail:*")) + list(
+                    r_client.scan_iter("ecomreview:lock:*")
+                )
+                if keys:
+                    r_client.delete(*keys)
+            except Exception:
+                pass
         with self._lock:
             self._failures.clear()
             self._locked_until.clear()
@@ -279,7 +305,15 @@ class TenantJobQuotaGuard:
             q.append(now)
 
     def reset(self) -> None:
-        """Clear in-memory tenant job counters (used in tests)."""
+        """Clear in-memory and Redis tenant job counters (used in tests)."""
+        r_client = rate_limiter._get_redis()
+        if r_client is not None:
+            try:
+                keys = list(r_client.scan_iter("ecomreview:tenant_jq:*"))
+                if keys:
+                    r_client.delete(*keys)
+            except Exception:
+                pass
         with self._lock:
             self._buckets.clear()
 

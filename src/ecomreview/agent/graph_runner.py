@@ -82,20 +82,27 @@ class EcomReviewGraphRunner:
                 shop_pb = {}
             shop_prof = shop_pb.get("shop_profile") or {}
             eff_industry = normalize_industry(shop_prof.get("industry"))
+            shop_channels = list(shop_prof.get("platforms") or ["shopee", "tiktok"])
             brand_voice = dict(shop_prof.get("brand_voice") or {})
             extra_oc = list(brand_voice.get("custom_overclaim_keywords") or [])
-            if eff_industry != "raincoat" or any(
-                brand_voice.get(k) for k in ("tone", "cskh_notes", "custom_overclaim_keywords")
+            if (
+                eff_industry != "raincoat"
+                or any(
+                    brand_voice.get(k) for k in ("tone", "cskh_notes", "custom_overclaim_keywords")
+                )
+                or any(c not in {"shopee", "tiktok"} for c in shop_channels)
             ):
                 run_planner = ActionPlanner(
                     llm_client=self.planner._llm_client,
                     use_llm=self.planner.use_llm,
                     industry=eff_industry,
                     brand_voice=brand_voice,
+                    channels=shop_channels,
                 )
                 run_critic = HybridCritic(
                     industry=eff_industry,
                     extra_overclaim_keywords=extra_oc,
+                    channels=shop_channels,
                 )
 
             # Node 1 & 2: SQL/Wilson CI Aggregator + Insight Engine

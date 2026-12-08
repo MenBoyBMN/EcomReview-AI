@@ -253,4 +253,31 @@ class ActionPlanBatch(BaseModel):
     )
 
 
+class BatchReviewItemResult(BaseModel):
+    """Single item result inside a batched LLM ABSA response."""
+
+    review_id: str = Field(description="Exact review_id matching the input XML tag")
+    overall_sentiment: Polarity = Field(description="Dominant sentiment of the review")
+    opinions: list[AspectOpinion] = Field(
+        default_factory=list, description="Extracted aspect opinions with verbatim evidence"
+    )
+    informative: bool = Field(
+        default=True,
+        description="True if review has specific product/service info; False if pure spam/generic",
+    )
+    intent_type: str = Field(
+        default="review",
+        description="Classification: 'review', 'lead', 'complaint', or 'spam'",
+    )
+
+
+class BatchReviewAnalysis(BaseModel):
+    """Structured batch of ABSA results for 1-15 reviews in a single LLM call."""
+
+    items: list[BatchReviewItemResult] = Field(
+        default_factory=list,
+        description="Analyzed items keyed by review_id",
+    )
+
+
 # CreBy: MenBoyBMN

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 
+import psycopg
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
@@ -62,8 +62,7 @@ class TestSecretEncryptionAtRest:
         monkeypatch.setenv("ECOMREVIEW_ENCRYPTION_KEY", k)
         monkeypatch.setenv("ECOMREVIEW_CORS_ORIGINS", "https://pilot.ecomreview.vn")
 
-        db_file = tmp_path / "enc_shops.db"
-        db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+        db = DatabaseManager()
         created = db.create_pilot_shop(
             slug="shop_enc",
             name="Shop Encrypted",
@@ -76,8 +75,8 @@ class TestSecretEncryptionAtRest:
         assert created["webhook_secret"] == "raw_wh_secret_123456"
         assert created["alert_config"]["telegram_bot_token"] == "99999:SECRET_TG_TOKEN"
 
-        # Inspect raw SQLite row directly to confirm ciphertext on disk
-        with sqlite3.connect(db_file) as raw_conn:
+        # Inspect raw PostgreSQL row directly to confirm ciphertext on disk
+        with psycopg.connect(db.database_url) as raw_conn:
             row = raw_conn.execute(
                 "SELECT webhook_secret, alert_config FROM pilot_shops WHERE slug = 'shop_enc'"
             ).fetchone()
@@ -104,7 +103,7 @@ class TestSecretEncryptionAtRest:
             role="owner",
             allowed_shops=["shop_enc"],
         )
-        app = create_app(db_path=str(db_file))
+        app = create_app()
         client = TestClient(app, base_url="https://testserver")
         client.post(
             "/api/v1/auth/login",
@@ -116,6 +115,33 @@ class TestSecretEncryptionAtRest:
         assert "webhook_secret" not in shop_item
         assert shop_item["alert_config"]["telegram_bot_token"] == ""
         assert shop_item["alert_config"]["telegram_bot_token_configured"] is True
+
+    def test_stale_webhook_secret_does_not_break_telegram_secret_loading(
+        self, tmp_path, monkeypatch
+    ):
+        k1 = Fernet.generate_key().decode("ascii")
+        k2 = Fernet.generate_key().decode("ascii")
+        monkeypatch.setenv("ECOMREVIEW_ENV", "production")
+        monkeypatch.setenv("ECOMREVIEW_ENCRYPTION_KEY", k1)
+
+        db = DatabaseManager()
+        db.create_pilot_shop(
+            slug="shop_stale",
+            name="Shop Stale",
+            webhook_secret="old_wh_secret_123456",
+        )
+
+        # Simulate key rotation/replacement without re-encrypting legacy webhook_secret
+        monkeypatch.setenv("ECOMREVIEW_ENCRYPTION_KEY", k2)
+        db.update_pilot_shop_alerts(
+            "shop_stale",
+            {"telegram_bot_token": "88888:NEW_TG_TOKEN", "telegram_chat_id": "123456"},
+        )
+
+        loaded = db.get_pilot_shop("shop_stale", include_secret=True)
+        assert loaded is not None
+        assert loaded["alert_config"]["telegram_bot_token"] == "88888:NEW_TG_TOKEN"
+        assert loaded["webhook_secret"] == ""
 
 
 # CreBy: MenBoyBMN

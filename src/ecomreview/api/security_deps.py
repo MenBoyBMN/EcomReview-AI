@@ -7,6 +7,7 @@ import os
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 import jwt
 from fastapi import Depends, Header, HTTPException, Request, status
@@ -32,6 +33,7 @@ class AuthPrincipal:
     role: str
     allowed_shops: list[str] = field(default_factory=list)
     auth_type: str = "dev_bypass"  # 'jwt' | 'api_key' | 'dev_bypass'
+    suspended_shops: dict[str, dict[str, Any]] = field(default_factory=dict, compare=False)
 
     @property
     def is_admin(self) -> bool:
@@ -106,14 +108,25 @@ def get_current_principal(
         email = str(claims["email"])
 
         db = getattr(request.app.state, "db", None)
+        suspended_shops: dict[str, dict[str, Any]] = {}
         if db is not None and uid is not None:
             db_user = db.get_user_by_id(uid)
+            if not db_user:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=(
+                        "Phiên đăng nhập đã bị thu hồi hoặc vô hiệu hóa. Vui lòng đăng nhập lại."
+                    ),
+                )
+            lock_info = db.evaluate_user_lock_state(db_user)
+            if lock_info is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=lock_info,
+                    headers={"X-Account-Locked": "1"},
+                )
             token_tv = int(claims.get("tv", 1))
-            if (
-                not db_user
-                or not db_user.get("is_active")
-                or int(db_user.get("token_version") or 1) != token_tv
-            ):
+            if int(db_user.get("token_version") or 1) != token_tv:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail=(
@@ -124,6 +137,13 @@ def get_current_principal(
             allowed_shops = [str(s) for s in (db_user.get("allowed_shops") or [])]
             full_name = str(db_user.get("full_name") or full_name)
             email = str(db_user.get("email") or email)
+            if role in ("owner", "cskh") and "*" not in allowed_shops:
+                shop_slugs = [s for s in allowed_shops if s and s != "*"]
+                if shop_slugs:
+                    shop_rows = db.list_pilot_shops(allowed_slugs=shop_slugs, include_inactive=True)
+                    for srow in shop_rows:
+                        if not srow.get("is_active"):
+                            suspended_shops[str(srow["slug"])] = srow
 
         principal = AuthPrincipal(
             user_id=uid,
@@ -132,6 +152,7 @@ def get_current_principal(
             role=role,
             allowed_shops=allowed_shops,
             auth_type="jwt",
+            suspended_shops=suspended_shops,
         )
         request.state.principal = principal
         return principal
@@ -225,11 +246,28 @@ def require_roles(*allowed_roles: str) -> Callable[..., AuthPrincipal]:
 
 
 def assert_shop_access(principal: AuthPrincipal, scenario_tag: str) -> None:
-    """Enforce per-shop tenant isolation to prevent cross-shop IDOR access."""
+    """Enforce per-shop tenant isolation and reject access to suspended shops."""
     if not principal.can_access_shop(scenario_tag):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Bạn không có quyền truy cập dữ liệu gian hàng '{scenario_tag}'.",
+        )
+    if not principal.is_admin and scenario_tag in principal.suspended_shops:
+        s_info = principal.suspended_shops[scenario_tag]
+        shop_name = str(s_info.get("name") or scenario_tag)
+        reason = s_info.get("locked_reason") or ""
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "SHOP_SUSPENDED",
+                "shop_slug": scenario_tag,
+                "shop_name": shop_name,
+                "reason": reason,
+                "message": (
+                    f"Gian hàng '{shop_name}' hiện đang bị Quản trị viên tạm khóa."
+                    + (f" Lý do: {reason}" if reason else "")
+                ),
+            },
         )
 
 

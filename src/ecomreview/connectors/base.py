@@ -8,9 +8,11 @@ from typing import Any
 
 
 class BasePlatformConnector(ABC):
-    """Contract for fetching customer reviews and posting approved replies to a marketplace."""
+    """Contract for fetching customer reviews and posting approved replies to a channel."""
 
     platform_name: str = "generic"
+    supports_reply: bool = True
+    auth_mode: str = "oauth"
 
     @abstractmethod
     def is_configured(self) -> bool:

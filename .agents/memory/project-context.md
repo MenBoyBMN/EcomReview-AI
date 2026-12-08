@@ -7,8 +7,9 @@ Tài liệu này lưu trữ kiến trúc tổng thể đang vận hành, trạng
 ## 1. Định Danh Sản Phẩm (Product Identity)
 - **Tên Sản Phẩm:** EcomReview AI
 - **Loại Hình Hệ Thống:** Nền tảng SaaS & AI Engine phân tích đánh giá khách hàng đa khía cạnh (ABSA), cảnh báo rủi ro chất lượng, tự động hóa lập kế hoạch Marketing/Vận hành và trợ lý CSKH thông minh cho thương mại điện tử.
-- **Kiến Trúc Triển Khai:** Fullstack Production System (FastAPI Backend 15 RESTful Endpoints + React 18/Vite 6 Dashboard + Dual-DB PostgreSQL 16 / SQLite + Multi-Engine AI Layer).
-- **Kho Lưu Trữ Tài Liệu Nền Tảng:** Các tài liệu nghiên cứu ban đầu, mô hình thử nghiệm (B2, B3, P0) và báo cáo học thuật đã được đóng gói lưu trữ tách biệt tại thư mục `Abount_System/` để giữ cho codebase chính thuần khiết chuẩn Production.
+- **Kiến Trúc Triển Khai:** Fullstack Production SaaS (FastAPI Backend + Modular Routers + React 18/Vite 6 Dashboard + PostgreSQL 16 + Alembic Migrations + Redis 7 / RQ Worker + Multi-Engine AI Layer).
+- **Đa Kênh & Đa Ngành Hàng:** Hỗ trợ 5 loại gian hàng (`shopee`, `tiktok`, `facebook`, `website`, `offline`) và 8 Playbook ngành hàng (`raincoat`, `fashion`, `cosmetics`, `home_living`, `electronics`, `fnb`, `services`, `retail`).
+- **Kho Lưu Trữ Tài Liệu Nền Tảng:** Các tài liệu báo cáo tuần và tóm tắt hệ thống được lưu trữ tách biệt tại thư mục `Abount_System/` (được `.gitignore` và `.dockerignore` bỏ qua).
 
 ---
 
@@ -17,15 +18,15 @@ Tài liệu này lưu trữ kiến trúc tổng thể đang vận hành, trạng
 | Phân Hệ | Thành Phần Kỹ Thuật Chính | Trạng Thái | Năng Lực Vận Hành Thực Tế |
 | :--- | :--- | :---: | :--- |
 | **1. Tiếp Nhận & Bảo Mật Dữ Liệu** | `security.py`, `normalize.py`, `ingest_service.py` | ✅ Sẵn sàng | Tự động ẩn danh PII (SĐT/Email), lọc Prompt Injection, chuẩn hóa Teencode tiếng Việt, nạp lô dữ liệu lớn không trùng lặp (`upsert`). |
-| **2. Động Cơ AI Đa Chế Độ** | `llm_provider.py`, `a1_gemini.py`, `b1_rule.py`, `factory.py` | ✅ Sẵn sàng | Chuyển đổi linh hoạt giữa Cloud Gemini Flash, Local Ollama (`qwen2.5:7b` kèm Self-Healing JSON Retry) và Rule-based Fallback (`B1`), tích hợp SHA-256 Cache. |
+| **2. Động Cơ AI Đa Chế Độ** | `llm_provider.py`, `a1_gemini.py`, `b1_rule.py`, `factory.py`, `hybrid_router.py`, `cache_store.py` | ✅ Sẵn sàng | Chuyển đổi linh hoạt giữa Cloud Gemini, Local Ollama (`qwen3:4b` kèm Self-Healing JSON Retry) và Rule-based Fallback (`B1`), tích hợp Redis-first SHA-256 Cache & hạn mức theo động cơ (`quota_service.py`). |
 | **3. Thống Kê Xác Thực & Cảnh Báo** | `tools_aggregator.py`, `insight_engine.py` | ✅ Sẵn sàng | Tính toán KPI không ảo giác số, khoảng tin cậy bất đối xứng **Wilson 95% CI**, phân tích xu hướng tuần/tháng, cảnh báo đột biến bằng kiểm định **Z-test**. |
 | **4. Tác Tử Lập Kế Hoạch & Kiểm Duyệt** | `planner.py`, `critic.py`, `evidence_selector.py`, `graph_runner.py` | ✅ Sẵn sàng | State-Graph tự trị: Tuyển chọn bằng chứng thực tế, sinh kế hoạch theo Playbook, kiểm duyệt nghiêm ngặt qua 7 luật `R1–R7` kèm cơ chế tự sửa lỗi (`Auto-Repair`). |
 | **5. Trợ Lý CSKH & Đo Lường Tác Động** | `reply_assistant.py`, `reporting.py` | ✅ Sẵn sàng | Soạn câu trả lời khách hàng tuân thủ 6 rào chắn `G1–G6`; đo lường hiệu quả trước/sau khi duyệt kế hoạch (`Impact Tracking`); xuất báo cáo Excel 6-sheet & HTML/PDF. |
-| **6. Backend API & Giao Diện Điều Hành** | `api/main.py` (15 Endpoints), `frontend/` (React + Vite + Tailwind) | ✅ Sẵn sàng | Hệ thống REST API bảo mật bằng `X-API-Key`, lưu vết kiểm toán `X-Reviewer`, xử lý tác vụ bất đồng bộ (`Background Jobs`), giao diện React trực quan 4 phân khu. |
+| **6. Backend API, Đa Kênh & Giao Diện** | `api/main.py`, `api/routers/`, `connectors/`, `jobs/queue_worker.py`, `frontend/` | ✅ Sẵn sàng | Hệ thống REST API bảo mật bằng JWT/RBAC (`admin`, `owner`, `cskh`) + `X-API-Key` + `X-Reviewer`, hàng đợi nền Redis RQ, tích hợp 5 loại kênh, Admin Console và giao diện React hiện đại. |
 
 ---
 
-## 3. Bản Đồ 15 RESTful API Endpoints Đang Vận Hành
+## 3. Các Nhóm RESTful API Chính Đang Vận Hành (`api/main.py` & `api/routers/`)
 
 1. `GET /api/v1/health`: Kiểm tra trạng thái sống của dịch vụ, kết nối DB, chế độ AI Engine và tổng số đánh giá.
 2. `POST /api/v1/reviews/upload`: Tiếp nhận lô đánh giá mới, khử khuẩn PII, phân tích ABSA và lưu trữ an toàn.
@@ -48,12 +49,12 @@ Tài liệu này lưu trữ kiến trúc tổng thể đang vận hành, trạng
 ## 4. Các Tham Số Cấu Hình Vận Hành (Production Configuration Parameters)
 
 ### 4.1. Biến Môi Trường & Động Cơ Hệ Thống (`.env`)
-- `ECOMREVIEW_DB_BACKEND`: `"postgres"` (Production/Docker) hoặc `"sqlite"` (Local/Standalone).
-- `DATABASE_URL` & `DATABASE_URL_RO`: Chuỗi kết nối đọc-ghi cho Backend và chuỗi kết nối chỉ đọc (`READ-ONLY`) dành riêng cho các truy vấn của Agent.
-- `ECOMREVIEW_API_KEY`: Khóa bảo mật xác thực qua header `X-API-Key` cho các endpoint thay đổi dữ liệu.
+- `DATABASE_URL` & `DATABASE_URL_RO`: Chuỗi kết nối PostgreSQL 16 đọc-ghi cho Backend và chuỗi kết nối chỉ đọc (`READ-ONLY`) dành riêng cho các truy vấn của Agent.
+- `REDIS_URL`: Kết nối Redis 7 phục vụ hàng đợi tác vụ nền RQ (`worker`), rate-limiting và SHA-256 cache.
+- `ECOMREVIEW_JWT_SECRET`, `ECOMREVIEW_ENCRYPTION_KEY`, `ECOMREVIEW_API_KEY`: Cấu hình xác thực JWT/RBAC, mã hóa secret Fernet và khóa API.
 - `ECOMREVIEW_CORS_ORIGINS`: Danh sách các domain Frontend được phép gọi API.
 - `DEMO_CACHE_MODE`: `"true"` hoặc `"false"` (ưu tiên tra cứu cache SHA-256 trước khi gọi LLM để tiết kiệm chi phí và tăng tốc độ phản hồi).
-- `GEMINI_API_KEY` & `OLLAMA_BASE_URL`: Cấu hình kết nối cho `UnifiedLLMClient` (hỗ trợ cả Cloud Gemini Flash và Local Ollama `qwen2.5:7b`).
+- `GEMINI_API_KEY`, `GEMINI_MODEL`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`: Cấu hình kết nối cho `UnifiedLLMClient` (hỗ trợ cả Cloud Gemini và Local Ollama, mặc định `qwen3:4b`) kèm quota theo từng động cơ (`GEMINI_MONTHLY_REVIEW_QUOTA`, `OLLAMA_MONTHLY_REVIEW_QUOTA`).
 
 ### 4.2. Tham Số Điều Phối & Kỷ Cương Kỹ Thuật Antigravity (AGY Tuning)
 - `AGENT_OPERATING_MODE = "CONSERVATIVE_SURGICAL_PRODUCTION"`: Chế độ phẫu thuật tối thiểu, ưu tiên tính ổn định, bảo mật và hiệu năng vận hành thực tế.

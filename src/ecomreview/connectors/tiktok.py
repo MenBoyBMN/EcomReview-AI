@@ -29,6 +29,7 @@ class TikTokShopConnector(BasePlatformConnector):
         base_url: str | None = None,
         auth_base_url: str | None = None,
         token_base_url: str | None = None,
+        service_id: str | None = None,
     ) -> None:
         self.app_key = (app_key or os.getenv("TIKTOK_APP_KEY", "")).strip()
         self.app_secret = (app_secret or os.getenv("TIKTOK_APP_SECRET", "")).strip()
@@ -44,6 +45,7 @@ class TikTokShopConnector(BasePlatformConnector):
         self.token_base_url = (
             token_base_url or os.getenv("TIKTOK_TOKEN_BASE_URL", "https://auth.tiktok-shops.com")
         ).rstrip("/")
+        self.service_id = (service_id or os.getenv("TIKTOK_SERVICE_ID", "")).strip()
 
     @classmethod
     def from_connection(cls, conn: dict[str, Any]) -> TikTokShopConnector:
@@ -58,15 +60,47 @@ class TikTokShopConnector(BasePlatformConnector):
 
     def build_auth_url(self, redirect_url: str, state: str = "") -> str:
         """Build TikTok Shop Partner OAuth authorization URL."""
-        if not self.app_key:
+        if not self.app_key and not self.service_id:
             raise RuntimeError("TIKTOK_APP_KEY is required for TikTok Shop OAuth.")
-        params = {
-            "app_key": self.app_key,
-            "redirect_uri": redirect_url.strip(),
-        }
+        if self.service_id:
+            params: dict[str, str] = {
+                "service_id": self.service_id,
+                "redirect_uri": redirect_url.strip(),
+            }
+            if self.app_key:
+                params["app_key"] = self.app_key
+        else:
+            params = {
+                "app_key": self.app_key,
+                "redirect_uri": redirect_url.strip(),
+            }
         if state:
             params["state"] = state
         return f"{self.auth_base_url}?{urlencode(params)}"
+
+    def fetch_authorized_shops(self, access_token: str | None = None) -> list[dict[str, Any]]:
+        """Query authorized shops for this token to retrieve real shop_cipher & name."""
+        token = (access_token or self.access_token).strip()
+        if not self.app_key or not self.app_secret or not token:
+            return []
+        api_path = "/authorization/202309/shops"
+        params = {
+            "app_key": self.app_key,
+            "timestamp": str(int(time.time())),
+        }
+        params["sign"] = self.sign_request(api_path, params)
+        headers = {"x-tts-access-token": token}
+        resp = requests.get(
+            f"{self.base_url}{api_path}",
+            params=params,
+            headers=headers,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        if int(body.get("code", 0) or 0) != 0:
+            return []
+        return list((body.get("data") or {}).get("shops") or [])
 
     def exchange_code_for_token(self, code: str, shop_cipher: str = "") -> dict[str, Any]:
         """Exchange TikTok Shop OAuth auth code for access_token & refresh_token."""
@@ -88,12 +122,24 @@ class TikTokShopConnector(BasePlatformConnector):
         if int(body.get("code", 0) or 0) != 0:
             raise RuntimeError(f"TikTok OAuth error: {body.get('message') or body.get('code')}")
         data = body.get("data") or {}
+        access_token = str(data.get("access_token") or "")
+        resolved_cipher = shop_cipher.strip()
+        resolved_shop_name = str(data.get("seller_name") or "")
+        if not resolved_cipher and access_token:
+            try:
+                shops = self.fetch_authorized_shops(access_token=access_token)
+            except Exception:
+                shops = []
+            if shops and isinstance(shops[0], dict):
+                resolved_cipher = str(shops[0].get("cipher") or shops[0].get("id") or "").strip()
+                if not resolved_shop_name:
+                    resolved_shop_name = str(shops[0].get("name") or "").strip()
         now_ts = int(time.time())
         exp_in = max(300, int(data.get("access_token_expire_in") or (now_ts + 7 * 86400)) - now_ts)
         return {
-            "external_shop_id": str(shop_cipher or data.get("open_id") or "tiktok_shop"),
-            "shop_name": str(data.get("seller_name") or ""),
-            "access_token": str(data.get("access_token") or ""),
+            "external_shop_id": str(resolved_cipher or data.get("open_id") or "tiktok_shop"),
+            "shop_name": resolved_shop_name,
+            "access_token": access_token,
             "refresh_token": str(data.get("refresh_token") or ""),
             "expires_in": exp_in,
         }

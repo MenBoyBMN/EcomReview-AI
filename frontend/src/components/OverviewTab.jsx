@@ -17,28 +17,60 @@ import {
   TrendingUp,
   Scale,
   Calendar,
+  Sparkles,
+  Loader2,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { ASPECT_META, getAspectLabel, getAspectShortLabel } from '../constants/taxonomy';
-import { Card, SectionHeader, StatCard, Badge, InfoTip, EmptyState, Button } from './ui';
+import {
+  ASPECT_META,
+  getAspectLabel,
+  getAspectShortLabel,
+  getChannelMeta,
+  getShopTypeMeta,
+} from '../constants/taxonomy';
+import {
+  Card,
+  SectionHeader,
+  StatCard,
+  Badge,
+  InfoTip,
+  EmptyState,
+  Button,
+  LoadingState,
+  BackendErrorState,
+} from './ui';
 import AspectHealthList from './AspectHealthList';
+import ChannelWorkspacePanel from './ChannelWorkspacePanel';
+import ShopTypeIcon from './ShopTypeIcon';
 
 export default function OverviewTab({
   overview,
   scenarioTag,
+  shopInfo = null,
+  userRole = 'owner',
   loadingOverview,
   loadError,
   onRetry,
+  onAnalysisDone,
   darkMode,
   onNavigateReviewsWithAspect,
+  onNavigateTab,
+  showToast,
 }) {
   const [trendPeriod, setTrendPeriod] = useState('month');
   const [trendAspect, setTrendAspect] = useState('');
   const [trends, setTrends] = useState([]);
-  const [loadingTrends, setLoadingTrends] = useState(false);
+  const [loadingTrends, setLoadingTrends] = useState(true);
   const [trendError, setTrendError] = useState(null);
+  const [runningAnalysis, setRunningAnalysis] = useState(false);
 
-  useEffect(() => {
+  const loadTrends = React.useCallback(() => {
+    if (!scenarioTag) {
+      setTrends([]);
+      setTrendError(null);
+      setLoadingTrends(false);
+      return () => {};
+    }
     let active = true;
     setLoadingTrends(true);
     setTrendError(null);
@@ -72,6 +104,36 @@ export default function OverviewTab({
     };
   }, [scenarioTag, trendPeriod, trendAspect]);
 
+  useEffect(() => {
+    return loadTrends();
+  }, [loadTrends]);
+
+  const handleRunOverviewAnalysis = async () => {
+    if (!scenarioTag) return;
+    try {
+      setRunningAnalysis(true);
+      const res = await api.runAnalysis({
+        scenario_tag: scenarioTag,
+        analyzer_method: 'auto',
+        min_n: 3,
+        async_mode: false,
+      });
+      await (onAnalysisDone || onRetry)?.();
+      loadTrends();
+      const unparsed = res?.unparsed_count ?? 0;
+      showToast?.(
+        unparsed > 0
+          ? `Đã phân tích AI xong ${unparsed} đánh giá mới và cập nhật số liệu Tổng quan.`
+          : 'Đã cập nhật lại toàn bộ thống kê Tổng quan từ cơ sở dữ liệu.',
+        'success'
+      );
+    } catch (err) {
+      showToast?.(err.message || 'Không thể chạy phân tích AI cho Tổng quan', 'error');
+    } finally {
+      setRunningAnalysis(false);
+    }
+  };
+
   const hiddenComplaintsRaw = overview?.hidden_complaints;
   const totalReviewsCount = overview?.total_reviews ?? 0;
 
@@ -97,55 +159,57 @@ export default function OverviewTab({
   }, [hiddenComplaintsRaw, totalReviewsCount]);
 
   if (!loadingOverview && loadError && !overview) {
-    return (
-      <Card>
-        <EmptyState
-          icon={AlertTriangle}
-          title="Không thể tải dữ liệu tổng quan"
-          description={loadError}
-          action={
-            onRetry && (
-              <Button variant="primary" size="sm" onClick={onRetry}>
-                Thử tải lại
-              </Button>
-            )
-          }
-        />
-      </Card>
-    );
+    return <BackendErrorState message={loadError} onRetry={onRetry} />;
   }
 
   if (loadingOverview || !overview) {
     return (
-      <div className="space-y-5 animate-pulse">
+      <div className="space-y-5">
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-          {[1, 2, 3, 4].map((k) => (
-            <div
-              key={k}
-              className="h-32 rounded-2xl bg-slate-200/70 dark:bg-slate-800/60"
-            />
-          ))}
+          <StatCard loading label="Tổng lượt đánh giá" tone="indigo" />
+          <StatCard loading label="Điểm sao trung bình" tone="emerald" />
+          <StatCard loading label="Tỷ lệ phàn nàn" tone="rose" />
+          <StatCard loading label="Phàn nàn ẩn (4–5★)" tone="amber" />
         </div>
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-          <div className="xl:col-span-7 h-80 rounded-2xl bg-slate-200/70 dark:bg-slate-800/60" />
-          <div className="xl:col-span-5 h-80 rounded-2xl bg-slate-200/70 dark:bg-slate-800/60" />
+          <Card className="xl:col-span-7">
+            <LoadingState compact title="Đang tải phân tích 8 khía cạnh..." className="h-72" />
+          </Card>
+          <Card className="xl:col-span-5">
+            <LoadingState compact title="Đang tải xu hướng theo thời gian..." className="h-72" />
+          </Card>
         </div>
+        <Card>
+          <LoadingState compact title="Đang tải bảng so sánh các kênh phản hồi..." />
+        </Card>
       </div>
     );
   }
 
   const {
     total_reviews = 0,
-    avg_rating = 0,
+    rated_reviews = 0,
+    avg_rating = null,
     positive_reviews = 0,
     negative_reviews = 0,
     negative_rate_pct = 0,
     negative_ci_95 = [0, 0],
-    platform_counts = { shopee: 0, tiktok: 0 },
+    platform_counts = {},
     aspect_stats = [],
     platform_comparison = [],
     sku_breakdown = [],
   } = overview;
+
+  const shopType = String(
+    shopInfo?.shop_type || overview?.shop_type || shopInfo?.platforms?.[0] || 'shopee'
+  ).toLowerCase();
+  const activeChannelEntries = Object.entries(platform_counts || {}).filter(
+    ([, cnt]) => Number(cnt || 0) > 0
+  );
+  const displayChannelEntries =
+    activeChannelEntries.length > 1
+      ? activeChannelEntries
+      : [[shopType, Number(platform_counts?.[shopType] ?? total_reviews ?? 0)]];
 
   const posRatePct =
     total_reviews > 0 ? ((positive_reviews / total_reviews) * 100).toFixed(1) : '0.0';
@@ -160,21 +224,34 @@ export default function OverviewTab({
         <StatCard
           label="Tổng lượt đánh giá"
           value={total_reviews.toLocaleString('vi-VN')}
-          unit="đánh giá"
+          unit="phản hồi"
           icon={MessageSquare}
           tone="indigo"
           footer={
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="badge-shopee">Shopee: {platform_counts.shopee || 0}</span>
-              <span className="badge-tiktok">TikTok: {platform_counts.tiktok || 0}</span>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {displayChannelEntries.map(([platKey, cnt]) => {
+                const chMeta =
+                  platKey === shopType ? getShopTypeMeta(platKey) : getChannelMeta(platKey);
+                return (
+                  <span
+                    key={platKey}
+                    className={`inline-flex items-center gap-1.5 ${chMeta.badgeClass}`}
+                  >
+                    <ShopTypeIcon shopType={platKey} size="xs" />
+                    <span>
+                      {chMeta.shortLabel}: {cnt}
+                    </span>
+                  </span>
+                );
+              })}
             </div>
           }
         />
 
         <StatCard
           label="Điểm sao trung bình"
-          value={avg_rating.toFixed(2)}
-          unit="/ 5.0 ★"
+          value={avg_rating !== null && avg_rating !== undefined ? Number(avg_rating).toFixed(2) : 'N/A'}
+          unit={avg_rating !== null && avg_rating !== undefined ? `/ 5.0 ★ (${rated_reviews || total_reviews})` : 'không kèm sao'}
           icon={Star}
           tone="emerald"
           footer={
@@ -224,6 +301,14 @@ export default function OverviewTab({
         />
       </div>
 
+      {/* Channel-specific workspace controls & analytics for 5 shop_types */}
+      <ChannelWorkspacePanel
+        scenarioTag={scenarioTag}
+        shopInfo={shopInfo}
+        onNavigateTab={onNavigateTab}
+        showToast={showToast}
+      />
+
       {/* Row 2: Aspect Health List + Sentiment Trend */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* Left: 8 Aspects Health List */}
@@ -231,6 +316,23 @@ export default function OverviewTab({
           <SectionHeader
             title="Khách hàng đánh giá từng khía cạnh thế nào?"
             subtitle="Xếp hạng từ khía cạnh bị phàn nàn nhiều nhất đến ít nhất để ưu tiên cải thiện"
+            actions={
+              userRole !== 'cskh' && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={runningAnalysis || !scenarioTag}
+                  onClick={handleRunOverviewAnalysis}
+                >
+                  {runningAnalysis ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>{runningAnalysis ? 'Đang phân tích...' : 'Phân tích AI'}</span>
+                </Button>
+              )
+            }
           />
           <AspectHealthList
             aspectStats={aspect_stats}
@@ -298,14 +400,17 @@ export default function OverviewTab({
           </div>
 
           {loadingTrends ? (
-            <div className="h-64 flex items-center justify-center text-xs text-slate-400">
-              Đang tải dữ liệu xu hướng...
-            </div>
+            <LoadingState compact title="Đang tải biểu đồ xu hướng..." className="h-64" />
           ) : trendError ? (
             <EmptyState
               icon={AlertTriangle}
               title="Không tải được biểu đồ xu hướng"
               description={trendError}
+              action={
+                <Button variant="secondary" size="sm" onClick={loadTrends}>
+                  Thử tải lại
+                </Button>
+              }
             />
           ) : trends.length === 0 ? (
             <EmptyState
@@ -405,50 +510,57 @@ export default function OverviewTab({
         </Card>
       </div>
 
-      {/* Row 3: Shopee vs TikTok Shop Comparison (Clean 4-column table) */}
-      <Card>
-        <SectionHeader
-          icon={Scale}
-          title="So sánh trải nghiệm khách hàng: Shopee và TikTok Shop"
-          subtitle="Đối chiếu tỷ lệ phàn nàn ở từng khía cạnh để biết sàn nào đang gặp vấn đề cần ưu tiên xử lý"
-        />
-
-        {platform_comparison.length === 0 ? (
-          <EmptyState
+      {/* Row 3: Multi-Channel Experience Comparison (only shown when multi-channel data exists) */}
+      {platform_comparison.length > 0 && (
+        <Card>
+          <SectionHeader
             icon={Scale}
-            title="Chưa đủ dữ liệu so sánh giữa 2 sàn"
-            description="Cần tối thiểu 5 ý kiến ở mỗi sàn trong cùng một khía cạnh để so sánh chính xác."
+            title={
+              platform_comparison[0].channel_a_label &&
+              platform_comparison[0].channel_b_label
+                ? `So sánh trải nghiệm khách hàng: ${platform_comparison[0].channel_a_label} và ${platform_comparison[0].channel_b_label}`
+                : 'So sánh trải nghiệm khách hàng giữa các kênh'
+            }
+            subtitle="Đối chiếu tỷ lệ phàn nàn ở từng khía cạnh để biết kênh nào đang gặp vấn đề cần ưu tiên xử lý"
           />
-        ) : (
+
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-sm">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 text-xs font-semibold">
                   <th className="py-2.5 px-3">Khía cạnh</th>
-                  <th className="py-2.5 px-3">Shopee (Tỷ lệ chê)</th>
-                  <th className="py-2.5 px-3">TikTok Shop (Tỷ lệ chê)</th>
-                  <th className="py-2.5 px-3">Kết luận & Gợi ý</th>
+                  <th className="py-2.5 px-3">
+                    {platform_comparison[0]?.channel_a_label || 'Shopee'} (Tỷ lệ chê)
+                  </th>
+                  <th className="py-2.5 px-3">
+                    {platform_comparison[0]?.channel_b_label || 'TikTok Shop'} (Tỷ lệ chê)
+                  </th>
+                  <th className="py-2.5 px-3">Kết luận &amp; Gợi ý</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                 {platform_comparison.map((row) => {
-                  const statTooltip = `Độ lệch: ${row.gap_pct}% | Kiểm định thống kê z = ${row.z_score}, p = ${row.p_value}. Shopee 95% CI: [${row.shopee_ci_95?.[0]}%–${row.shopee_ci_95?.[1]}%], TikTok 95% CI: [${row.tiktok_ci_95?.[0]}%–${row.tiktok_ci_95?.[1]}%].`;
+                  const chALabel = row.channel_a_label || getChannelMeta(row.channel_a || 'shopee').label;
+                  const chBLabel = row.channel_b_label || getChannelMeta(row.channel_b || 'tiktok').label;
+                  const chANeg = row.channel_a_neg_pct ?? row.shopee_neg_pct;
+                  const chATot = row.channel_a_total ?? row.shopee_total;
+                  const chACi = row.channel_a_ci_95 ?? row.shopee_ci_95;
+                  const chBNeg = row.channel_b_neg_pct ?? row.tiktok_neg_pct;
+                  const chBTot = row.channel_b_total ?? row.tiktok_total;
+                  const chBCi = row.channel_b_ci_95 ?? row.tiktok_ci_95;
+                  const higherLabel =
+                    row.higher_platform && row.higher_platform !== 'equal'
+                      ? getChannelMeta(row.higher_platform).label
+                      : '';
+                  const statTooltip = `Độ lệch: ${row.gap_pct}% | Kiểm định thống kê z = ${row.z_score}, p = ${row.p_value}. ${chALabel} 95% CI: [${chACi?.[0]}%–${chACi?.[1]}%], ${chBLabel} 95% CI: [${chBCi?.[0]}%–${chBCi?.[1]}%].`;
 
-                  let summaryLabel = 'Hai sàn tương đương nhau';
+                  let summaryLabel = 'Các kênh tương đương nhau';
                   let summaryTone = 'neutral';
-                  if (row.significant) {
-                    if (row.higher_platform === 'shopee') {
-                      summaryLabel = `Shopee phàn nàn cao hơn rõ rệt (+${row.gap_pct}%)`;
-                      summaryTone = 'danger';
-                    } else if (row.higher_platform === 'tiktok') {
-                      summaryLabel = `TikTok phàn nàn cao hơn rõ rệt (+${row.gap_pct}%)`;
-                      summaryTone = 'danger';
-                    }
-                  } else if (row.gap_pct >= 10) {
-                    summaryLabel =
-                      row.higher_platform === 'shopee'
-                        ? `Shopee cao hơn ${row.gap_pct}% (chưa đủ mẫu kết luận)`
-                        : `TikTok cao hơn ${row.gap_pct}% (chưa đủ mẫu kết luận)`;
+                  if (row.significant && higherLabel) {
+                    summaryLabel = `${higherLabel} phàn nàn cao hơn rõ rệt (+${row.gap_pct}%)`;
+                    summaryTone = 'danger';
+                  } else if (row.gap_pct >= 10 && higherLabel) {
+                    summaryLabel = `${higherLabel} cao hơn ${row.gap_pct}% (chưa đủ mẫu kết luận)`;
                     summaryTone = 'warning';
                   }
 
@@ -462,18 +574,18 @@ export default function OverviewTab({
                       </td>
                       <td className="py-3 px-3 tabular-nums">
                         <span className="font-bold text-orange-600 dark:text-orange-400">
-                          {row.shopee_neg_pct}%
+                          {chANeg}%
                         </span>{' '}
                         <span className="text-xs text-slate-400">
-                          ({row.shopee_total} ý kiến)
+                          ({chATot} ý kiến)
                         </span>
                       </td>
                       <td className="py-3 px-3 tabular-nums">
                         <span className="font-bold text-cyan-600 dark:text-cyan-400">
-                          {row.tiktok_neg_pct}%
+                          {chBNeg}%
                         </span>{' '}
                         <span className="text-xs text-slate-400">
-                          ({row.tiktok_total} ý kiến)
+                          ({chBTot} ý kiến)
                         </span>
                       </td>
                       <td className="py-3 px-3">
@@ -488,8 +600,8 @@ export default function OverviewTab({
               </tbody>
             </table>
           </div>
-        )}
-      </Card>
+        </Card>
+      )}
 
       {sku_breakdown.length > 0 && (
         <Card>
@@ -522,7 +634,9 @@ export default function OverviewTab({
                       {sku.variation}
                     </td>
                     <td className="py-2.5 px-3 tabular-nums">{sku.total_reviews}</td>
-                    <td className="py-2.5 px-3 tabular-nums">{sku.avg_rating}★</td>
+                    <td className="py-2.5 px-3 tabular-nums">
+                      {sku.avg_rating !== null && sku.avg_rating !== undefined ? `${sku.avg_rating}★` : '—'}
+                    </td>
                     <td className="py-2.5 px-3 tabular-nums">
                       <Badge tone={sku.negative_rate_pct >= 30 ? 'danger' : 'neutral'}>
                         {sku.negative_rate_pct}% ({sku.wilson_ci_low}%–{sku.wilson_ci_high}%)

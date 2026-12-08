@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import sqlite3
+import os
 from pathlib import Path
 
 from alembic.config import Config
@@ -25,9 +25,7 @@ def _setup_app(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ECOMREVIEW_CORS_ORIGINS", "https://pilot.ecomreview.vn")
     monkeypatch.setenv("ECOMREVIEW_TRACE_DIR", str(tmp_path / "traces"))
     monkeypatch.delenv("ECOMREVIEW_API_KEY", raising=False)
-
-    db_file = tmp_path / "sec_audit.db"
-    db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+    db = DatabaseManager()
     db.create_pilot_shop(slug="shop_alpha", name="Shop Alpha")
     db.create_pilot_shop(slug="shop_beta", name="Shop Beta")
 
@@ -70,7 +68,7 @@ def _setup_app(tmp_path: Path, monkeypatch):
             created_at="2026-10-01",
         )
 
-    app = create_app(db_path=str(db_file))
+    app = create_app()
     return app, db, admin_u, owner_a
 
 
@@ -300,25 +298,29 @@ class TestSecurityAuditAndSessions:
         )
         assert r_other.status_code == 200
 
-    def test_alembic_upgrade_head_applies_0001_through_0003_cleanly(self, tmp_path, monkeypatch):
-        db_file = tmp_path / "alembic_fresh.db"
-        monkeypatch.setenv("ECOMREVIEW_DB_BACKEND", "sqlite")
-        monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
-
+    def test_alembic_upgrade_head_applies_0001_through_0003_cleanly(self):
+        pg_url = os.environ["DATABASE_URL"]
+        sa_url = pg_url.replace("postgresql://", "postgresql+psycopg://", 1)
         repo_root = Path(__file__).resolve().parents[1]
         cfg = Config(str(repo_root / "alembic.ini"))
         cfg.set_main_option("script_location", str(repo_root / "alembic"))
-        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file.as_posix()}")
+        cfg.set_main_option("sqlalchemy.url", sa_url)
         command.upgrade(cfg, "head")
 
-        with sqlite3.connect(db_file) as conn:
+        db = DatabaseManager()
+        with db.get_connection(read_only=False) as conn:
             tables = {
-                row[0]
+                row["table_name"]
                 for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
                 ).fetchall()
             }
-            user_cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+            user_cols = {
+                row["column_name"]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = 'users'"
+                ).fetchall()
+            }
 
         assert {"shop_api_keys", "audit_logs", "refresh_tokens"}.issubset(tables)
         assert "token_version" in user_cols

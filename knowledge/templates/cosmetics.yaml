@@ -14,6 +14,26 @@ aspect_labels:
   CUSTOMER_SERVICE: "Tư vấn da & Đổi trả"
   ACCESSIBILITY_DESIGN: "Tông màu & Bao bì"
 
+aspect_descriptions:
+  WATERPROOF: "Độ thẩm thấu nhanh, không bết dính, độ bền màu/lâu trôi khi gặp nước mồ hôi."
+  MATERIAL_DURABILITY: "Kết cấu kem/serum, vòi xịt/nắp chai chắc chắn, tem niêm phong, hạn sử dụng."
+  FIT_SIZE: "Dung tích thực tế, độ phù hợp với loại da (da dầu, da khô, da nhạy cảm)."
+  COMFORT_USABILITY: "Cảm giác dịu nhẹ hay châm chích, kích ứng, nổi mụn, mùi hương nồng hay thơm nhẹ."
+  PRICE_VALUE: "Mức giá so với dung tích và hiệu quả cải thiện trên da."
+  PACKAGING_SHIPPING: "Bọc chống sốc, không rò rỉ chảy đổ khi vận chuyển, tốc độ giao hàng."
+  CUSTOMER_SERVICE: "Tư vấn chu trình chăm sóc da, xác minh hàng chính hãng và hỗ trợ đổi trả."
+  ACCESSIBILITY_DESIGN: "Tông màu son/phấn chuẩn, thiết kế vỏ hộp, bao bì sang trọng."
+
+aspect_keywords:
+  WATERPROOF: ["thấm", "thẩm thấu", "lâu trôi", "kiềm dầu", "chống nước", "bết", "nhờn"]
+  MATERIAL_DURABILITY: ["kết cấu", "chất kem", "vòi", "nắp", "date", "hạn dùng", "chai", "vỡ", "niêm phong"]
+  FIT_SIZE: ["dung tích", "ml", "da dầu", "da khô", "nhạy cảm", "hợp da", "phù hợp"]
+  COMFORT_USABILITY: ["dịu", "kích ứng", "rát", "châm chích", "nổi mụn", "mùi", "thơm", "nồng"]
+  PRICE_VALUE: ["giá", "tiền", "đắt", "rẻ", "đáng", "hiệu quả"]
+  PACKAGING_SHIPPING: ["chống sốc", "đóng gói", "giao", "ship", "chảy", "rò", "móp"]
+  CUSTOMER_SERVICE: ["tư vấn", "cskh", "hỗ trợ", "đổi trả", "chính hãng", "check"]
+  ACCESSIBILITY_DESIGN: ["màu", "tông", "tone", "bao bì", "đẹp", "vỏ", "mẫu"]
+
 guardrails:
   overclaim_keywords:
     - "trắng bật tông 100%"

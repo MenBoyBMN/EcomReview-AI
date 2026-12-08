@@ -246,6 +246,8 @@ def notify_critical_reviews(
     reviews: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Send proactive alerts for severe negative reviews (default rating <= 2)."""
+    if not reviews:
+        return []
     _, cfg, _ = _resolve_alert_config(db, scenario_tag)
     if cfg.get("enable_critical_review_alert", True) is False:
         return []
@@ -253,19 +255,28 @@ def notify_critical_reviews(
     all_results: list[dict[str, Any]] = []
 
     for item in reviews:
-        rating = int(item.get("rating") or 5)
-        if rating > max_rating:
+        raw_rating = item.get("rating")
+        rating: int | None = int(raw_rating) if raw_rating is not None else None
+        sentiment = str(item.get("overall_sentiment") or "").strip().lower()
+        is_critical_starred = rating is not None and rating <= max_rating
+        is_critical_unrated = rating is None and sentiment == "negative"
+        if not is_critical_starred and not is_critical_unrated:
             continue
         rid = str(item.get("review_id") or "")
         text = scrub_pii(str(item.get("text") or item.get("text_raw") or ""))
         platform = str(item.get("platform") or "shopee").upper()
         product = str(item.get("product") or "")
+        alert_title = (
+            f"Đánh giá {rating}★ mới trên {platform} (#{rid})"
+            if rating is not None
+            else f"Phản hồi tiêu cực (không kèm sao) trên {platform} (#{rid})"
+        )
         res = dispatch_alert(
             db=db,
             scenario_tag=scenario_tag,
             dedup_key=f"critical_review:{scenario_tag}:{rid}",
-            severity="HIGH" if rating == 1 else "MEDIUM",
-            title=f"Đánh giá {rating}★ mới trên {platform} (#{rid})",
+            severity="HIGH" if (rating == 1 or is_critical_unrated) else "MEDIUM",
+            title=alert_title,
             message_text=f"Sản phẩm: {product}\nNội dung: {text[:260]}",
             payload={
                 "type": "critical_review",
@@ -285,6 +296,8 @@ def notify_trend_alerts(
     alerts: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Send proactive alerts for statistical Z-test spikes detected after analysis."""
+    if not alerts:
+        return []
     _, cfg, _ = _resolve_alert_config(db, scenario_tag)
     if cfg.get("enable_ztest_alert", True) is False:
         return []

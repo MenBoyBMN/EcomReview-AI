@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import sqlite3
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -50,9 +50,7 @@ def _setup_3a_app(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ECOMREVIEW_TRACE_DIR", str(tmp_path / "traces"))
     monkeypatch.setenv("ECOMREVIEW_QUEUE_DISABLE", "true")
     monkeypatch.delenv("ECOMREVIEW_API_KEY", raising=False)
-
-    db_file = tmp_path / "phase3a.db"
-    db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+    db = DatabaseManager()
     db.create_pilot_shop(slug="shop_beauty", name="Lumina Beauty", industry="cosmetics")
     db.create_pilot_shop(slug="shop_rain", name="Raincoat VN", industry="raincoat")
     db.upsert_user(
@@ -62,7 +60,7 @@ def _setup_3a_app(tmp_path: Path, monkeypatch):
         role="owner",
         allowed_shops=["shop_beauty"],
     )
-    app = create_app(db_path=str(db_file))
+    app = create_app()
     return app, db
 
 
@@ -142,7 +140,7 @@ class TestPhase3APlaybooksDigestMetrics:
 
         ind_res = client.get("/api/v1/industries")
         assert ind_res.status_code == 200
-        assert len(ind_res.json()["industries"]) == 5
+        assert len(ind_res.json()["industries"]) == 8
 
         # Update shop profile & brand voice (ensure PII in notes is scrubbed)
         prof_res = client.patch(
@@ -306,18 +304,17 @@ class TestPhase3APlaybooksDigestMetrics:
             assert len(captured_payloads) == 1
             assert b'"msg_type": "interactive"' in captured_payloads[0]
 
-            # Scheduled Monday 09:00 ICT on same week should deduplicate cleanly
+            # Scheduled Monday 09:00 ICT (2026-W48) runs once and deduplicates on repeat
             monday_09_ict_utc = datetime(2026, 11, 23, 2, 0, tzinfo=timezone.utc)
-            sched_res = run_scheduled_weekly_digests(
-                db_path=str(db.db_path), now_utc=monday_09_ict_utc
-            )
+            sched_first = run_scheduled_weekly_digests(now_utc=monday_09_ict_utc)
+            assert len(sched_first) == 1
+            assert sched_first[0]["week_key"] == "2026-W48"
+            sched_res = run_scheduled_weekly_digests(now_utc=monday_09_ict_utc)
             assert sched_res == []
 
             # Next Monday 09:00 ICT (2026-W49) should trigger exactly once
             next_monday_utc = datetime(2026, 11, 30, 2, 0, tzinfo=timezone.utc)
-            sched_next = run_scheduled_weekly_digests(
-                db_path=str(db.db_path), now_utc=next_monday_utc
-            )
+            sched_next = run_scheduled_weekly_digests(now_utc=next_monday_utc)
             assert len(sched_next) == 1
             assert sched_next[0]["week_key"] == "2026-W49"
 
@@ -340,29 +337,32 @@ class TestPhase3APlaybooksDigestMetrics:
         )
         assert dup_call[0]["status"] == "skipped_duplicate"
 
-    def test_alembic_0006_and_daily_aspect_metrics_zero_drift(self, tmp_path, monkeypatch):
-        db_file = tmp_path / "alembic_0006.db"
-        monkeypatch.setenv("ECOMREVIEW_DB_BACKEND", "sqlite")
-        monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
-
+    def test_alembic_0006_and_daily_aspect_metrics_zero_drift(self):
+        pg_url = os.environ["DATABASE_URL"]
+        sa_url = pg_url.replace("postgresql://", "postgresql+psycopg://", 1)
         repo_root = Path(__file__).resolve().parents[1]
         cfg = Config(str(repo_root / "alembic.ini"))
         cfg.set_main_option("script_location", str(repo_root / "alembic"))
-        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file.as_posix()}")
+        cfg.set_main_option("sqlalchemy.url", sa_url)
         command.upgrade(cfg, "head")
 
-        with sqlite3.connect(db_file) as conn:
-            rev_cols = {r[1] for r in conn.execute("PRAGMA table_info(reviews)").fetchall()}
-            tables = {
-                r[0]
+        db = DatabaseManager()
+        with db.get_connection(read_only=False) as conn:
+            rev_cols = {
+                r["column_name"]
                 for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'reviews'"
+                ).fetchall()
+            }
+            tables = {
+                r["table_name"]
+                for r in conn.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
                 ).fetchall()
             }
         assert "created_at_ts" in rev_cols
         assert "daily_aspect_metrics" in tables
-
-        db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
         records = []
         for idx in range(10):
             records.append(

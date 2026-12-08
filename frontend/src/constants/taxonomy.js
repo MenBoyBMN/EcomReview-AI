@@ -84,8 +84,8 @@ export const INSIGHT_KIND_META = {
     accentBorder: 'border-l-amber-500',
   },
   PLATFORM_GAP: {
-    label: 'Chênh lệch giữa 2 sàn',
-    shortLabel: 'Chênh lệch sàn',
+    label: 'Chênh lệch giữa các kênh',
+    shortLabel: 'Chênh lệch kênh',
     tone: 'info',
     accentBorder: 'border-l-indigo-500',
   },
@@ -184,14 +184,172 @@ export const CRITIC_RULES_SUMMARY = [
   { id: 'R4', name: 'Không quảng cáo quá sự thật', desc: 'Cấm các cụm từ cam kết lố như "chống thấm 100%", "chống nước tuyệt đối".' },
   { id: 'R5', name: 'Đúng nhóm Marketing / Vận hành', desc: 'Phân loại chính xác việc của đội Marketing và việc của xưởng/kho.' },
   { id: 'R6', name: 'Không trùng lặp nội dung', desc: 'Các đề xuất trong cùng kế hoạch không bị lặp ý (Jaccard <= 0.80).' },
-  { id: 'R7', name: 'Tuân thủ chính sách sàn', desc: 'Cấm tặng tiền đổi 5 sao hoặc kéo khách giao dịch ngoài Shopee / TikTok.' },
+  { id: 'R7', name: 'An toàn chính sách kênh', desc: 'Cấm tặng tiền đổi 5 sao hoặc kéo khách giao dịch ngoài sàn TMĐT (với Shopee/TikTok Shop).' },
 ];
 
-export function getAspectLabel(code) {
+export const SHOP_TYPES_META = {
+  shopee: {
+    code: 'shopee',
+    label: 'Shopee',
+    shortLabel: 'Shopee',
+    category: 'Sàn TMĐT',
+    badgeClass: 'bg-orange-100 text-orange-700 border-orange-200 dark:bg-orange-950/50 dark:text-orange-300 dark:border-orange-800',
+    accentGradient: 'from-orange-500 to-rose-500',
+    color: '#EE4D2D',
+    allowManualEntry: false,
+    strictMarketplace: true,
+    supportsOAuthSync: true,
+    supportsExcelImport: true,
+    supportsReplyPush: true,
+    description: 'Đồng bộ OAuth trực tiếp + Excel/CSV, giám sát điểm sao & tỷ lệ lỗi theo SKU.',
+  },
+  tiktok: {
+    code: 'tiktok',
+    label: 'TikTok Shop',
+    shortLabel: 'TikTok',
+    category: 'Sàn TMĐT',
+    badgeClass: 'bg-cyan-100 text-cyan-700 border-cyan-200 dark:bg-cyan-950/50 dark:text-cyan-300 dark:border-cyan-800',
+    accentGradient: 'from-slate-900 to-cyan-600',
+    color: '#06B6D4',
+    allowManualEntry: false,
+    strictMarketplace: true,
+    supportsOAuthSync: true,
+    supportsExcelImport: true,
+    supportsReplyPush: true,
+    description: 'Đồng bộ OAuth + Excel/CSV, theo dõi tỷ lệ NRR & cảnh báo sai lệch Live/Video.',
+  },
+  facebook: {
+    code: 'facebook',
+    label: 'Facebook Fanpage',
+    shortLabel: 'Facebook',
+    category: 'Mạng xã hội',
+    badgeClass: 'bg-blue-100 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800',
+    accentGradient: 'from-blue-600 to-indigo-600',
+    color: '#1877F2',
+    allowManualEntry: true,
+    strictMarketplace: false,
+    supportsOAuthSync: true,
+    supportsExcelImport: true,
+    supportsReplyPush: true,
+    description: 'Gom đánh giá, bình luận bài viết & Messenger 2 chiều; AI tự tách Lead vs Khiếu nại.',
+  },
+  website: {
+    code: 'website',
+    label: 'Website riêng',
+    shortLabel: 'Website',
+    category: 'Cầu API 2 chiều',
+    badgeClass: 'bg-violet-100 text-violet-700 border-violet-200 dark:bg-violet-950/50 dark:text-violet-300 dark:border-violet-800',
+    accentGradient: 'from-violet-600 to-purple-600',
+    color: '#7C3AED',
+    allowManualEntry: false,
+    strictMarketplace: false,
+    supportsOAuthSync: false,
+    supportsExcelImport: true,
+    supportsReplyPush: true,
+    description: 'Cầu REST API 2 chiều (Push/Pull JSON + Reply Webhook HMAC-SHA256) + Excel/CSV.',
+  },
+  offline_store: {
+    code: 'offline_store',
+    label: 'Cửa hàng Offline',
+    shortLabel: 'Offline',
+    category: 'Tại cửa hàng',
+    badgeClass: 'bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800',
+    accentGradient: 'from-emerald-600 to-teal-600',
+    color: '#059669',
+    allowManualEntry: true,
+    strictMarketplace: false,
+    supportsOAuthSync: false,
+    supportsExcelImport: true,
+    supportsReplyPush: false,
+    description: 'Quản lý theo từng chi nhánh, tải mã QR góp ý tại quầy & kịch bản gọi/Zalo CSKH.',
+  },
+};
+
+export const ALL_SHOP_TYPES = Object.values(SHOP_TYPES_META);
+
+export function getShopTypeMeta(shopType) {
+  const norm = String(shopType || '').trim().toLowerCase();
+  return SHOP_TYPES_META[norm] || SHOP_TYPES_META.shopee;
+}
+
+export const CHANNEL_META = {
+  shopee: {
+    code: 'shopee',
+    label: 'Shopee',
+    shortLabel: 'Shopee',
+    badgeClass: 'badge-shopee',
+    color: '#EE4D2D',
+  },
+  tiktok: {
+    code: 'tiktok',
+    label: 'TikTok Shop',
+    shortLabel: 'TikTok',
+    badgeClass: 'badge-tiktok',
+    color: '#06B6D4',
+  },
+  facebook: {
+    code: 'facebook',
+    label: 'Facebook',
+    shortLabel: 'Facebook',
+    badgeClass: 'badge-facebook',
+    color: '#1877F2',
+  },
+  website: {
+    code: 'website',
+    label: 'Website',
+    shortLabel: 'Website',
+    badgeClass: 'badge-other',
+    color: '#7C3AED',
+  },
+  offline_store: {
+    code: 'offline_store',
+    label: 'Cửa hàng Offline',
+    shortLabel: 'Offline',
+    badgeClass: 'badge-other',
+    color: '#059669',
+  },
+};
+
+export const ALL_CHANNELS = Object.values(CHANNEL_META);
+
+export const INDUSTRY_FALLBACK_OPTIONS = [
+  { industry: 'raincoat', display_name: 'Áo mưa & Đồ đi mưa' },
+  { industry: 'fashion', display_name: 'Thời trang & May mặc' },
+  { industry: 'cosmetics', display_name: 'Mỹ phẩm & Chăm sóc da' },
+  { industry: 'home_living', display_name: 'Gia dụng & Đời sống' },
+  { industry: 'electronics', display_name: 'Phụ kiện & Điện tử' },
+  { industry: 'fnb', display_name: 'F&B — Nhà hàng, Quán ăn & Đồ uống' },
+  { industry: 'services', display_name: 'Dịch vụ — Spa, Phòng khám, Giáo dục & Sửa chữa' },
+  { industry: 'retail', display_name: 'Bán lẻ tổng hợp & Cửa hàng địa phương' },
+];
+
+export function getChannelMeta(code) {
+  const norm = String(code || '').trim().toLowerCase();
+  return (
+    CHANNEL_META[norm] || {
+      code: norm || 'other',
+      label: norm ? norm.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) : 'Kênh khác',
+      shortLabel: norm || 'Khác',
+      badgeClass: 'badge-other',
+      color: '#64748B',
+    }
+  );
+}
+
+export function formatRating(rating) {
+  if (rating === null || rating === undefined || rating === '') {
+    return 'Không sao';
+  }
+  return `${rating} ★`;
+}
+
+export function getAspectLabel(code, customLabels = null) {
+  if (customLabels && customLabels[code]) return customLabels[code];
   return ASPECT_META[code]?.label || code || 'Tổng thể';
 }
 
-export function getAspectShortLabel(code) {
+export function getAspectShortLabel(code, customLabels = null) {
+  if (customLabels && customLabels[code]) return customLabels[code];
   return ASPECT_META[code]?.shortLabel || code || 'Chung';
 }
 

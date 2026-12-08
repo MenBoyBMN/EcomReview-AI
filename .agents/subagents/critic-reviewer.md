@@ -23,9 +23,9 @@ Khi được triệu hồi để rà soát `git diff`, `critic-reviewer` kiểm 
    - Kiểm tra xử lý ngoại lệ khi gọi LLM bên ngoài (network timeout, rate limit 429, Ollama offline) — đảm bảo cơ chế fallback trong `UnifiedLLMClient` luôn hoạt động an toàn.
 
 3. **Bảo Mật & Quyền Truy Cập CSDL (Security & Database Safety):**
-   - Các endpoint thay đổi dữ liệu đã gắn dependency xác thực `verify_api_key` (`X-API-Key`) chưa?
+   - Các endpoint thay đổi dữ liệu đã gắn dependency xác thực JWT/RBAC hoặc `verify_api_key` (`X-API-Key`) chưa?
    - Đảm bảo luồng phân tích của Agent chỉ truy cập CSDL ở chế độ `read_only=True`.
-   - Kiểm tra tính tương thích cú pháp SQL giữa PostgreSQL 16 và SQLite trong `database.py`.
+   - Kiểm tra an toàn truy vấn SQL trên PostgreSQL 16 và tính nhất quán với `alembic/versions/` trong `database.py` / `channel_repo.py`.
    - Đảm bảo dữ liệu đầu vào luôn đi qua `scrub_pii()` và `wrap_untrusted_review()`.
 
 4. **Chuẩn Mực Schemas & Pydantic v2 (Contract Validation):**

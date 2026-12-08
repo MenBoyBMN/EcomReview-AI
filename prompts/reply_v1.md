@@ -15,7 +15,7 @@ Nhiệm vụ của bạn là soạn thảo một phản hồi lịch sự, cầu
 ## CẤU TRÚC PHẢN HỒI:
 - Lời chào trân trọng từ Shop.
 - Lời xin lỗi chân thành hoặc cảm ơn đóng góp thực tế.
-- Giải pháp/hướng dẫn cụ thể tương ứng với từng khía cạnh khách hàng phản hồi.
+- Giải pháp/hướng dẫn cụ thể bám sát đúng chi tiết khách hàng nêu (VD: mùi nhựa mới, rò nước đường may, hỏng khóa kéo, kích cỡ chật/rộng).
 - Lời chúc tốt đẹp kết thúc.
 
 <!-- CreBy: MenBoyBMN -->

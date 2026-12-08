@@ -92,7 +92,7 @@ def test_evidence_selector_emerging_general_excludes_specific_aspect_negatives(t
     from ecomreview.agent.evidence_selector import get_emerging_general_issues
     from ecomreview.db.database import DatabaseManager
 
-    db = DatabaseManager(tmp_path / "test_emerging.db")
+    db = DatabaseManager()
     for i in range(4):
         db.upsert_review_and_opinions(
             review_id=f"wp_neg_{i}",
@@ -156,7 +156,7 @@ def test_ingest_identical_short_reviews_distinct_ids(tmp_path) -> None:
     from ecomreview.db.database import DatabaseManager
     from ecomreview.ingest_service import ingest_review_batch
 
-    db = DatabaseManager(tmp_path / "test_ingest_dup.db")
+    db = DatabaseManager()
     batch = [
         {"platform": "shopee", "rating": 5, "text": "áo đẹp"},
         {"platform": "shopee", "rating": 5, "text": "áo đẹp"},
@@ -272,7 +272,7 @@ def test_api_validation_and_query_reviews_filtered_by_ids(tmp_path) -> None:
 
     from ecomreview.api.main import create_app
 
-    app = create_app(db_path=str(tmp_path / "api_val.db"))
+    app = create_app()
     client = TestClient(app)
 
     bad_upload = client.post(
@@ -316,7 +316,7 @@ def test_get_action_impact_clamps_min_n_and_handles_iso_post_end(tmp_path) -> No
     from ecomreview.agent.tools_aggregator import get_action_impact
     from ecomreview.db.database import DatabaseManager
 
-    db = DatabaseManager(tmp_path / "impact_iso.db")
+    db = DatabaseManager()
     db.upsert_review_and_opinions(
         review_id="pre_1",
         platform="shopee",

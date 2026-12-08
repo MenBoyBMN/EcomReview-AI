@@ -1,22 +1,19 @@
-"""Tests for dual database backend (SQLite & PostgreSQL) and read-only enforcement."""
+"""Tests for pure PostgreSQL 16 database backend and read-only enforcement."""
 
-import os
-import sqlite3
-
+import psycopg
 import pytest
 
 from ecomreview.db.database import DatabaseManager
 
 
 class TestDatabaseBackend:
-    """Validate database initialization, querying, and security boundaries."""
+    """Validate PostgreSQL initialization, querying, and security boundaries."""
 
-    def test_sqlite_initialization_and_crud(self, tmp_path):
-        """Verify SQLite backend initializes all 6 core tables and supports RETURNING id."""
-        db_file = tmp_path / "test_backend.db"
-        db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+    def test_postgres_initialization_and_crud(self):
+        """Verify PostgreSQL backend initializes tables and supports CRUD + RETURNING id."""
+        db = DatabaseManager()
+        assert db.backend == "postgres"
 
-        # Insert review
         db.upsert_review_and_opinions(
             review_id="test_001",
             platform="tiktok",
@@ -41,12 +38,11 @@ class TestDatabaseBackend:
             assert row["rating"] == 5
             assert row["platform"] == "tiktok"
 
-    def test_sqlite_read_only_mode_blocks_writes(self, tmp_path):
-        """Verify read_only=True blocks write transactions with SQLite OperationalError."""
-        db_file = tmp_path / "test_ro.db"
-        db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+    def test_postgres_read_only_mode_blocks_writes(self):
+        """Verify read_only=True blocks write transactions in PostgreSQL."""
+        db = DatabaseManager()
 
-        with pytest.raises(sqlite3.OperationalError, match="attempt to write a readonly database"):
+        with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
             with db.get_connection(read_only=True) as conn:
                 conn.execute(
                     "INSERT INTO reviews (review_id, scenario_tag, text_raw, text_norm) "
@@ -54,10 +50,19 @@ class TestDatabaseBackend:
                     ("fail_01", "test", "raw", "norm"),
                 )
 
-    def test_record_action_decision_with_decided_by(self, tmp_path):
+    def test_postgres_ro_role_blocks_sensitive_tables(self):
+        """Verify ecom_agent_ro role cannot SELECT sensitive credential/user tables."""
+        db = DatabaseManager()
+        if "ecom_agent_ro" not in db.database_url_ro:
+            pytest.skip("DATABASE_URL_RO is not using ecom_agent_ro role.")
+
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            with db.get_connection(read_only=True) as conn:
+                conn.execute("SELECT email FROM users LIMIT 1").fetchall()
+
+    def test_record_action_decision_with_decided_by(self):
         """Verify decided_by is persisted in action_feedback."""
-        db_file = tmp_path / "test_act.db"
-        db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+        db = DatabaseManager()
 
         aid = db.insert_action(
             scenario_tag="test_scenario",
@@ -96,8 +101,7 @@ class TestDatabaseBackend:
         """Re-running graph archives previous actions instead of deleting action_feedback."""
         from ecomreview.agent.graph_runner import EcomReviewGraphRunner
 
-        db_file = tmp_path / "test_archive.db"
-        db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+        db = DatabaseManager()
 
         for i in range(6):
             pol = "negative" if i < 4 else "positive"
@@ -158,20 +162,6 @@ class TestDatabaseBackend:
         replies = db.list_review_replies("arc_000", "arc_scen")
         assert len(replies) == 1
         assert replies[0]["created_by"] == "cskh_staff"
-
-    def test_postgres_integration_when_url_provided(self):
-        """Execute integration tests on PostgreSQL 16 if ECOMREVIEW_TEST_PG_URL is set."""
-        pg_url = os.getenv("ECOMREVIEW_TEST_PG_URL")
-        if not pg_url:
-            pytest.skip("ECOMREVIEW_TEST_PG_URL not configured. Skipping live PostgreSQL test.")
-
-        db = DatabaseManager(db_backend="postgres", database_url=pg_url)
-        assert db.backend == "postgres"
-
-        with db.get_connection(read_only=False) as conn:
-            cur = conn.execute("SELECT 1 AS check_col")
-            res = cur.fetchone()
-            assert res["check_col"] == 1
 
 
 # CreBy: MenBoyBMN

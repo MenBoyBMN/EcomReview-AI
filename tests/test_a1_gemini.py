@@ -77,8 +77,9 @@ class TestA1GeminiAnalyzer:
         monkeypatch.delenv("GEMINI_MODEL", raising=False)
         monkeypatch.delenv("GEMINI_MODEL_POOL", raising=False)
         default_analyzer = A1GeminiAnalyzer(cache_dir=tmp_path, api_key="dummy_key")
-        assert default_analyzer.model_id == "gemini-3.5-flash"
+        assert default_analyzer.model_id == "gemini-4-hydrogen"
         assert default_analyzer.model_pool == [
+            "gemini-4-hydrogen",
             "gemini-3.5-flash",
             "gemini-3.5-flash-lite",
             "gemini-flash-latest",
@@ -169,6 +170,114 @@ class TestA1GeminiAnalyzer:
         assert res_b.opinions[0].aspect == Aspect.WATERPROOF
         worker_b._client.models.generate_content.assert_not_called()
         assert worker_b.cache_store.stats()["hits_redis"] == 1
+
+    def test_primary_model_priority_without_round_robin(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        monkeypatch.delenv("GEMINI_MODEL_POOL", raising=False)
+        analyzer = A1GeminiAnalyzer(cache_dir=tmp_path, api_key="dummy_key")
+        called_models = []
+
+        def fake_generate_content(model, contents, config):
+            called_models.append(model)
+            return type(
+                "Resp",
+                (),
+                {
+                    "text": (
+                        '{"overall_sentiment": "positive", "informative": true, '
+                        '"opinions": [{"aspect": "WATERPROOF", "polarity": "positive", '
+                        '"evidence": "chống nước"}]}'
+                    )
+                },
+            )()
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = fake_generate_content
+        analyzer._client = mock_client
+
+        for i in range(3):
+            res = analyzer.analyze_review(f"Áo mưa chống nước tốt lắm #{i}")
+            assert res.overall_sentiment == Polarity.POS
+            assert analyzer.last_model_used == "gemini-4-hydrogen"
+
+        assert called_models == ["gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-4-hydrogen"]
+
+    def test_primary_model_429_falls_back_and_does_not_pollute_primary_cache(
+        self, tmp_path, monkeypatch
+    ):
+        from google.genai import errors
+
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        monkeypatch.delenv("GEMINI_MODEL_POOL", raising=False)
+        analyzer = A1GeminiAnalyzer(cache_dir=tmp_path, api_key="dummy_key")
+        called_models = []
+
+        def fake_generate_content(model, contents, config):
+            called_models.append(model)
+            if model == "gemini-4-hydrogen":
+                raise errors.ClientError(429, {"error": {"message": "429 RESOURCE_EXHAUSTED"}})
+            return type(
+                "Resp",
+                (),
+                {
+                    "text": (
+                        '{"overall_sentiment": "negative", "informative": true, '
+                        '"opinions": [{"aspect": "WATERPROOF", "polarity": "negative", '
+                        '"evidence": "thấm nước"}]}'
+                    )
+                },
+            )()
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = fake_generate_content
+        analyzer._client = mock_client
+
+        text = "Đi mưa bị thấm nước vào áo"
+        res = analyzer.analyze_review(text)
+        assert res.overall_sentiment == Polarity.NEG
+        assert analyzer.last_model_used == "gemini-3.5-flash"
+        assert called_models == ["gemini-4-hydrogen", "gemini-3.5-flash"]
+
+        # Primary cache must NOT be polluted with secondary-model response
+        cache_file = tmp_path / f"gemini_{analyzer._compute_cache_key(text)}.json"
+        assert not cache_file.exists()
+
+    def test_primary_model_503_504_switches_immediately_without_triple_retry(
+        self, tmp_path, monkeypatch
+    ):
+        from google.genai import errors
+
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        monkeypatch.delenv("GEMINI_MODEL_POOL", raising=False)
+        analyzer = A1GeminiAnalyzer(cache_dir=tmp_path, api_key="dummy_key")
+        called_models = []
+
+        def fake_generate_content(model, contents, config):
+            called_models.append(model)
+            if model == "gemini-4-hydrogen":
+                raise errors.ServerError(503, {"error": {"message": "503 UNAVAILABLE"}})
+            if model == "gemini-3.5-flash":
+                raise errors.ServerError(504, {"error": {"message": "504 DEADLINE_EXCEEDED"}})
+            return type(
+                "Resp",
+                (),
+                {
+                    "text": (
+                        '{"overall_sentiment": "negative", "informative": true, '
+                        '"opinions": [{"aspect": "WATERPROOF", "polarity": "negative", '
+                        '"evidence": "thấm nước"}]}'
+                    )
+                },
+            )()
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = fake_generate_content
+        analyzer._client = mock_client
+
+        res = analyzer.analyze_review("Áo mưa bị thấm nước")
+        assert res.overall_sentiment == Polarity.NEG
+        assert analyzer.last_model_used == "gemini-3.5-flash-lite"
+        assert called_models == ["gemini-4-hydrogen", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
 
 
 # CreBy: MenBoyBMN

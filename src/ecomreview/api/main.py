@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import ipaddress
 import json
 import logging
@@ -36,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 import jwt
+import requests
 from fastapi import (
     BackgroundTasks,
     Depends,
@@ -51,12 +53,16 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from ecomreview.agent.graph_runner import EcomReviewGraphRunner
 from ecomreview.agent.insight_engine import InsightEngine
+from ecomreview.agent.marketing_assets import (
+    VALID_ASSET_TYPES,
+    generate_marketing_assets_for_action,
+)
 from ecomreview.agent.playbook_loader import list_industry_templates, normalize_industry
 from ecomreview.agent.reply_assistant import (
     auto_reply_eligible_five_star_reviews,
@@ -102,6 +108,11 @@ from ecomreview.api.rate_limit import (
     tenant_job_quota,
     webhook_replay_guard,
 )
+from ecomreview.api.routers import sign_hmac_sha256
+from ecomreview.api.routers.channel_analytics import register_channel_analytics_routes
+from ecomreview.api.routers.facebook import register_facebook_routes
+from ecomreview.api.routers.offline_cskh import register_offline_and_cskh_routes
+from ecomreview.api.routers.website_bridge import register_website_bridge_routes
 from ecomreview.api.security_deps import (
     VALID_ROLES,
     AuthPrincipal,
@@ -111,20 +122,37 @@ from ecomreview.api.security_deps import (
     require_roles,
 )
 from ecomreview.billing.quota_service import (
-    PLAN_CATALOG,
-    QuotaExceededError,
+    EngineQuotaExceeded,
+    assert_method_quota,
+    build_engine_status,
     current_month_key,
+    get_ai_engine_capacity,
+    get_engine_monthly_quotas,
+    get_workspace_capacity_limits,
     record_reply_usage,
-    resolve_subscription,
 )
-from ecomreview.connectors.factory import SUPPORTED_PLATFORMS, get_connector_class
+from ecomreview.channels import (
+    is_manual_entry_allowed,
+    list_channels,
+    list_shop_types,
+    normalize_channel,
+    normalize_shop_type,
+)
+from ecomreview.connectors.factory import (
+    OAUTH_PLATFORMS,
+    SUPPORTED_PLATFORMS,
+    get_connector_class,
+)
 from ecomreview.crypto import get_encryption_keys
 from ecomreview.db.database import DatabaseManager
 from ecomreview.ingest_service import (
     MAX_ASYNC_UPLOAD_ROWS,
     MAX_UPLOAD_FILE_BYTES,
     MAX_UPLOAD_ROWS,
+    analyze_unparsed_reviews,
+    build_import_template_csv,
     ingest_review_batch,
+    list_import_presets,
     parse_review_file,
 )
 from ecomreview.jobs.queue_worker import (
@@ -153,16 +181,32 @@ def _validate_analyzer_method(analyzer_method: str) -> None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
 
+def _enforce_engine_quota(
+    db: DatabaseManager, scenario_tag: str, analyzer_method: str, needed: int
+) -> None:
+    """Reject work on an AI engine whose monthly quota is exhausted (HTTP 429)."""
+    try:
+        assert_method_quota(db, scenario_tag, analyzer_method, needed=needed)
+    except EngineQuotaExceeded as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
+
+
 class ReviewUploadItem(BaseModel):
     """Single review record for batch ingestion."""
 
     review_id: str
     platform: str = "tiktok"
-    shop: str = "shop_a"
-    product: str = "ao_mua_da_ca"
+    shop: str = ""
+    product: str = ""
     variation: str = ""
-    rating: int = Field(default=5, ge=1, le=5)
+    rating: int | None = Field(default=5, ge=1, le=5)
     text: str = Field(validation_alias=AliasChoices("text", "text_raw"))
+    source: str = "upload"
+    intent_type: str | None = None
+    source_post_id: str | None = None
+    branch_name: str | None = None
+    customer_contact: str | None = None
+    external_author_id: str | None = None
     overall_sentiment: str | None = None
     created_at: str | None = None
     opinions: list[dict[str, Any]] = Field(default_factory=list)
@@ -195,6 +239,7 @@ class ReviewUploadRequest(BaseModel):
 
     scenario_tag: str = "real_shop"
     analyzer_method: str = "a1_gemini_v2"
+    manual_entry: bool = False
     reviews: list[ReviewUploadItem] = Field(min_length=1, max_length=1000)
 
 
@@ -240,12 +285,16 @@ class LoginRequest(BaseModel):
 
 
 class CreateShopRequest(BaseModel):
-    """Payload to register a Pilot shop (slug maps 1-to-1 to scenario_tag)."""
+    """Payload to register a Pilot shop (1 shop = 1 canonical shop_type)."""
 
-    slug: str = Field(min_length=2, max_length=64)
+    slug: str | None = Field(default=None, max_length=64)
     name: str = Field(min_length=2, max_length=120)
     industry: str = "raincoat"
-    platforms: list[str] = Field(default_factory=lambda: ["shopee", "tiktok"])
+    shop_type: str | None = None
+    platforms: list[str] | None = None
+    initial_branch_name: str | None = Field(default=None, max_length=120)
+    initial_branch_address: str | None = Field(default=None, max_length=240)
+    reply_webhook_url: str | None = Field(default=None, max_length=400)
 
 
 class UpdateShopAlertsRequest(BaseModel):
@@ -261,12 +310,15 @@ class UpdateShopAlertsRequest(BaseModel):
     enable_critical_review_alert: bool = True
     enable_ztest_alert: bool = True
     auto_reply_5star_enabled: bool | None = None
+    auto_plan_enabled: bool | None = None
+    auto_plan_cooldown_hours: int | None = Field(default=None, ge=1, le=168)
 
 
 class UpdateShopProfileRequest(BaseModel):
-    """Industry template and per-shop CSKH/Planner Brand Voice configuration."""
+    """Industry template, active channels, and per-shop CSKH/Planner Brand Voice config."""
 
     industry: str | None = None
+    platforms: list[str] | None = None
     tone: str | None = Field(default=None, max_length=200)
     shop_signature: str | None = Field(default=None, max_length=120)
     return_policy: str | None = Field(default=None, max_length=200)
@@ -309,6 +361,41 @@ class UpdateUserStatusRequest(BaseModel):
     """Admin payload to activate or suspend a user account."""
 
     is_active: bool
+    reason: str | None = Field(default=None, max_length=300)
+
+
+class AdminUpdateUserRequest(BaseModel):
+    """Admin payload to update user full name, role, and allowed shops."""
+
+    full_name: str | None = Field(default=None, min_length=1, max_length=120)
+    role: str | None = None
+    allowed_shops: list[str] | None = None
+
+
+class AdminResetPasswordRequest(BaseModel):
+    """Admin payload to reset a user's password and revoke active tokens."""
+
+    new_password: str = Field(min_length=8, max_length=160)
+
+
+class UpdateShopStatusRequest(BaseModel):
+    """Admin payload to activate or suspend a Pilot shop tenant."""
+
+    is_active: bool
+    reason: str | None = Field(default=None, max_length=300)
+
+
+class DismissJobRequest(BaseModel):
+    """Admin payload to acknowledge/dismiss a failed background job."""
+
+    note: str = Field(default="", max_length=300)
+
+
+class TeamUpdateUserRequest(BaseModel):
+    """Owner/Admin payload to update CSKH staff name and assigned shops."""
+
+    full_name: str | None = Field(default=None, min_length=1, max_length=120)
+    allowed_shops: list[str] | None = None
 
 
 class CreateShopApiKeyRequest(BaseModel):
@@ -332,15 +419,33 @@ class AuthorizeConnectorRequest(BaseModel):
 
 
 class ManualConnectorRequest(BaseModel):
-    """Payload to save or update a shop marketplace connection directly."""
+    """Payload to save or update a shop channel connection directly."""
 
-    external_shop_id: str = Field(min_length=1, max_length=120)
-    access_token: str = Field(min_length=4, max_length=1000)
+    external_shop_id: str = Field(min_length=1, max_length=300)
+    access_token: str = Field(default="", max_length=1000)
     refresh_token: str | None = None
     expires_in_seconds: int = Field(default=14400, ge=60, le=31536000)
     shop_name: str | None = None
     auto_sync_enabled: bool = True
     sync_interval_minutes: int = Field(default=30, ge=5, le=1440)
+    config_json: dict[str, Any] = Field(default_factory=dict)
+
+
+class GenerateMarketingAssetsRequest(BaseModel):
+    """Request payload to generate ready-to-use marketing assets for an action."""
+
+    scenario_tag: str = "real_shop"
+    asset_types: list[str] = Field(default_factory=lambda: list(VALID_ASSET_TYPES))
+    channel: str | None = None
+
+
+class UpdateMarketingAssetRequest(BaseModel):
+    """Payload to update status, title, or content of a generated marketing asset."""
+
+    scenario_tag: str = "real_shop"
+    status: str | None = Field(default=None, description="DRAFT, APPROVED, or PUBLISHED")
+    title: str | None = Field(default=None, max_length=180)
+    content: str | None = Field(default=None, max_length=3000)
 
 
 class SyncConnectorRequest(BaseModel):
@@ -365,6 +470,33 @@ class BulkReplyStatusRequest(BaseModel):
     reply_ids: list[int] = Field(min_length=1, max_length=50)
     status: str = Field(description="APPROVED or SENT")
     push_to_marketplace: bool = True
+    safe_only: bool = False
+
+
+class ReviewAssignRequest(BaseModel):
+    """Owner/Admin payload to assign or reassign a review to a CSKH staff member."""
+
+    scenario_tag: str = "real_shop"
+    assigned_to_user_id: int
+    owner_note: str = Field(default="", max_length=600)
+    priority: str = Field(default="NORMAL", description="NORMAL or URGENT")
+    require_owner_approval: bool = False
+
+
+class ReviewCaseUpdateRequest(BaseModel):
+    """Update CSKH internal case notes/outcome or Owner revision feedback."""
+
+    scenario_tag: str = "real_shop"
+    internal_note: str | None = Field(default=None, max_length=800)
+    resolution_outcome: str | None = Field(default=None, max_length=120)
+    status: str | None = Field(default=None, description="NEEDS_REVISION, IN_PROGRESS, or DONE")
+    owner_feedback: str | None = Field(default=None, max_length=600)
+
+
+class NotificationReadRequest(BaseModel):
+    """Payload to mark one notification or all notifications as read."""
+
+    notification_id: int | None = None
 
 
 class AutoReply5StarRequest(BaseModel):
@@ -376,8 +508,8 @@ class AutoReply5StarRequest(BaseModel):
     push_to_marketplace: bool = True
 
 
-class RegisterTrialRequest(BaseModel):
-    """Self-service 14-day trial workspace signup payload."""
+class RegisterAccountRequest(BaseModel):
+    """Self-service account and isolated workspace registration payload."""
 
     email: str = Field(min_length=3, max_length=160)
     password: str = Field(min_length=6, max_length=160)
@@ -385,24 +517,19 @@ class RegisterTrialRequest(BaseModel):
     shop_name: str = Field(min_length=2, max_length=120)
     shop_slug: str | None = Field(default=None, max_length=64)
     industry: str = "raincoat"
-    seed_sample_data: bool = True
 
 
-class AdminUpdateSubscriptionRequest(BaseModel):
-    """Admin payload to assign or upgrade a tenant SaaS subscription package."""
-
-    plan_code: str = Field(default="basic")
-    status: str = Field(default="ACTIVE")
-    monthly_llm_review_limit: int | None = Field(default=None, ge=0, le=5000000)
-    max_shops: int | None = Field(default=None, ge=1, le=1000)
-    max_users: int | None = Field(default=None, ge=1, le=1000)
-    overage_policy: str = Field(default="fallback_b1")
-    notes: str | None = Field(default=None, max_length=500)
-
-
-def _is_sla_overdue(rating: int, reply_status: str, created_at: str | None) -> bool:
-    """Flag negative/low-rating reviews (<=3 stars) unanswered for >24 hours."""
-    if rating > 3 or reply_status.upper() == "SENT" or not created_at:
+def _is_sla_overdue(
+    rating: int | None,
+    reply_status: str,
+    created_at: str | None,
+    overall_sentiment: str | None = None,
+) -> bool:
+    """Flag negative or <=3-star reviews unanswered for >24 hours."""
+    is_neg = (rating is not None and rating <= 3) or (
+        rating is None and str(overall_sentiment or "").strip().lower() == "negative"
+    )
+    if not is_neg or reply_status.upper() == "SENT" or not created_at:
         return False
     raw = created_at.strip()[:10]
     try:
@@ -410,6 +537,53 @@ def _is_sla_overdue(rating: int, reply_status: str, created_at: str | None) -> b
         return datetime.now(timezone.utc) - rev_dt > timedelta(hours=24)
     except ValueError:
         return False
+
+
+def _assert_cskh_case_writable(
+    db: DatabaseManager,
+    review_id: str,
+    scenario_tag: str,
+    principal: AuthPrincipal,
+) -> dict[str, Any] | None:
+    """Enforce soft-lock: prevent a CSKH from modifying a case actively assigned to another CSKH."""
+    assignment = db.get_review_assignment(review_id=review_id, scenario_tag=scenario_tag)
+    if (
+        principal.role == "cskh"
+        and assignment
+        and assignment.get("assigned_to_user_id") is not None
+        and assignment.get("status") != "DONE"
+        and principal.user_id is not None
+        and int(assignment["assigned_to_user_id"]) != int(principal.user_id)
+    ):
+        assignee_label = assignment.get("assigned_to_name") or assignment.get("assigned_to_email")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Đánh giá #{review_id} đang được giao cho {assignee_label}.",
+        )
+    return assignment
+
+
+def _notify_shop_owners(
+    db: DatabaseManager,
+    scenario_tag: str,
+    review_id: str,
+    event_type: str,
+    title: str,
+    body: str = "",
+) -> None:
+    """Send an in-app notification to all active Owners of a shop."""
+    for owner_id in db.list_shop_owner_ids(scenario_tag):
+        try:
+            db.create_notification(
+                recipient_user_id=owner_id,
+                scenario_tag=scenario_tag,
+                review_id=review_id,
+                event_type=event_type,
+                title=title,
+                body=body,
+            )
+        except Exception as exc:
+            logger.warning("Failed to notify owner %s for %s: %s", owner_id, review_id, exc)
 
 
 def _execute_analysis_task(
@@ -421,77 +595,29 @@ def _execute_analysis_task(
 ) -> None:
     """Internal task runner for synchronous or background analysis jobs."""
     try:
-        with db.get_connection(read_only=True) as conn:
-            unparsed = conn.execute(
-                """
-                SELECT r.* FROM reviews r
-                LEFT JOIN opinions o
-                  ON r.review_id = o.review_id AND r.scenario_tag = o.scenario_tag
-                WHERE r.scenario_tag = ?
-                GROUP BY r.review_id, r.scenario_tag
-                HAVING COUNT(o.id) = 0
-                """,
-                (scenario_tag,),
-            ).fetchall()
-
-        used_fallback = False
-        if unparsed:
-            analyzer = get_analyzer(analyzer_method)
-            for r in unparsed:
-                clean_raw = str(r["text_raw"])
-                res = analyzer.analyze_review(clean_raw)
-                if getattr(analyzer, "last_used_fallback", False):
-                    used_fallback = True
-                ops = [
-                    {
-                        "aspect": op.aspect.value
-                        if hasattr(op.aspect, "value")
-                        else str(op.aspect),
-                        "polarity": op.polarity.value
-                        if hasattr(op.polarity, "value")
-                        else str(op.polarity),
-                        "evidence": op.evidence,
-                        "evidence_ok": getattr(op, "evidence_ok", True),
-                    }
-                    for op in res.opinions
-                ]
-                item_method = f"{analyzer_method}+b1_fallback" if used_fallback else analyzer_method
-                db.upsert_review_and_opinions(
-                    review_id=str(r["review_id"]),
-                    platform=str(r["platform"]),
-                    shop=str(r["shop"]),
-                    product=str(r["product"]),
-                    rating=int(r["rating"] or 5),
-                    text_raw=clean_raw,
-                    text_norm=str(r["text_norm"]),
-                    source=str(r["source"] or "api_upload"),
-                    scenario_tag=scenario_tag,
-                    overall_sentiment=str(
-                        r["overall_sentiment"]
-                        or (
-                            res.overall_sentiment.value
-                            if hasattr(res.overall_sentiment, "value")
-                            else str(res.overall_sentiment)
-                        )
-                    ).lower(),
-                    informative=bool(res.informative),
-                    opinions=ops,
-                    analyzer_method=item_method,
-                    created_at=str(r["created_at"]) if r["created_at"] else None,
-                )
-
-        effective_method = f"{analyzer_method}+b1_fallback" if used_fallback else analyzer_method
+        analysis_res = analyze_unparsed_reviews(
+            db=db, scenario_tag=scenario_tag, analyzer_method=analyzer_method
+        )
         engine = InsightEngine(db=db)
         insights = engine.generate_insights(scenario_tag=scenario_tag, min_n=min_n, persist=True)
         alerts = detect_trend_alerts(scenario_tag=scenario_tag, min_n=min_n, db=db)
-        dispatches = notify_trend_alerts(db=db, scenario_tag=scenario_tag, alerts=alerts)
+        try:
+            dispatches = notify_trend_alerts(db=db, scenario_tag=scenario_tag, alerts=alerts)
+        except Exception as alert_exc:
+            logger.warning(
+                "Trend alert dispatch skipped/failed for %s: %s", scenario_tag, alert_exc
+            )
+            dispatches = []
         db.log_job_complete(
             job_id,
             status="completed",
             details={
                 "scenario_tag": scenario_tag,
-                "analyzer_method": effective_method,
-                "unparsed_count": len(unparsed),
+                "analyzer_method": analysis_res["analyzer_method"],
+                "fallback_triggered": analysis_res["fallback_triggered"],
+                "analyzer_breakdown": analysis_res["analyzer_breakdown"],
+                "switch_reasons": analysis_res["switch_reasons"],
+                "unparsed_count": analysis_res["unparsed_count"],
                 "insights_generated": len(insights),
                 "alerts_detected": len(alerts),
                 "alerts_dispatched": len([d for d in dispatches if d.get("status") == "SENT"]),
@@ -509,8 +635,117 @@ def _execute_analysis_task(
             logger.exception("Failed to mark analysis job %d as failed", job_id)
 
 
-def create_app(db_path: str | None = None) -> FastAPI:
-    """Factory creating the FastAPI application with configurable database path."""
+_sign_hmac_sha256 = sign_hmac_sha256
+
+
+def _dispatch_website_reply_webhook(
+    db: DatabaseManager,
+    slug: str,
+    review_id: str,
+    reply_text: str,
+    reviewer: str,
+    reply_id: int | None = None,
+    *,
+    force: bool = False,
+) -> dict[str, Any] | None:
+    """Sign and POST reply callback to Website shop's configured reply_webhook_url."""
+    shop = db.get_pilot_shop(slug, include_secret=False)
+    if not shop or normalize_shop_type(shop.get("shop_type")) != "website":
+        return None
+    cfg = db.get_website_bridge_config(slug, include_secrets=True)
+    if not cfg or not str(cfg.get("reply_webhook_url") or "").strip():
+        return None
+    if not force and not cfg.get("auto_push_reply", True):
+        return None
+
+    target_url = str(cfg["reply_webhook_url"]).strip()
+    payload_dict = {
+        "event": "reply.sent",
+        "shop_slug": slug,
+        "review_id": review_id,
+        "reply_id": reply_id,
+        "reply_text": reply_text,
+        "sent_by": reviewer,
+        "sent_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    try:
+        validate_webhook_url(target_url)
+    except ValueError as ssrf_exc:
+        err_msg = str(ssrf_exc)
+        log_row = db.create_reply_delivery_log(
+            scenario_tag=slug,
+            reply_id=reply_id,
+            review_id=review_id,
+            target_url=target_url,
+            http_status=None,
+            status="FAILED",
+            error_message=err_msg,
+        )
+        if reply_id is not None:
+            db.update_review_reply_external_sync(reply_id, "FAILED", err_msg)
+        return {"log_id": log_row["id"], "status": "FAILED", "error": err_msg}
+
+    secret_plain = str(cfg.get("reply_webhook_secret") or "").strip()
+    body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json", "X-EcomReview-Event": "reply.sent"}
+    if secret_plain:
+        headers["X-EcomReview-Signature"] = _sign_hmac_sha256(secret_plain, body_bytes)
+
+    try:
+        resp = requests.post(target_url, data=body_bytes, headers=headers, timeout=8)
+        snippet = (resp.text or "")[:200]
+        if 200 <= resp.status_code < 300:
+            log_row = db.create_reply_delivery_log(
+                scenario_tag=slug,
+                reply_id=reply_id,
+                review_id=review_id,
+                target_url=target_url,
+                http_status=resp.status_code,
+                status="SENT",
+                error_message="",
+                response_snippet=snippet,
+            )
+            if reply_id is not None:
+                db.update_review_reply_external_sync(reply_id, "PUSHED", None)
+            return {"log_id": log_row["id"], "status": "SENT", "http_status": resp.status_code}
+        err_msg = f"HTTP {resp.status_code}: {snippet[:180]}"
+        log_row = db.create_reply_delivery_log(
+            scenario_tag=slug,
+            reply_id=reply_id,
+            review_id=review_id,
+            target_url=target_url,
+            http_status=resp.status_code,
+            status="FAILED",
+            error_message=err_msg,
+            response_snippet=snippet,
+        )
+        if reply_id is not None:
+            db.update_review_reply_external_sync(reply_id, "FAILED", err_msg)
+        return {
+            "log_id": log_row["id"],
+            "status": "FAILED",
+            "http_status": resp.status_code,
+            "error": err_msg,
+        }
+    except Exception as exc:
+        err_msg = str(exc)[:220]
+        log_row = db.create_reply_delivery_log(
+            scenario_tag=slug,
+            reply_id=reply_id,
+            review_id=review_id,
+            target_url=target_url,
+            http_status=None,
+            status="FAILED",
+            error_message=err_msg,
+        )
+        if reply_id is not None:
+            db.update_review_reply_external_sync(reply_id, "FAILED", err_msg)
+        return {"log_id": log_row["id"], "status": "FAILED", "error": err_msg}
+
+
+def create_app(database_url: str | None = None) -> FastAPI:
+    """Factory creating the FastAPI application backed purely by PostgreSQL 16 + Redis 7."""
     resolved_origins = [
         o.strip() for o in os.getenv("ECOMREVIEW_CORS_ORIGINS", "*").split(",") if o.strip()
     ] or ["*"]
@@ -551,8 +786,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    resolved_db_path = db_path or os.getenv("ECOMREVIEW_SQLITE_PATH")
-    db_instance = DatabaseManager(db_path=resolved_db_path)
+    db_instance = DatabaseManager(database_url=database_url)
     app.state.db = db_instance
 
     def _get_db() -> DatabaseManager:
@@ -634,11 +868,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             )
         db = _get_db()
         user = db.get_user_by_email(payload.email, include_hash=True)
-        if (
-            not user
-            or not user["is_active"]
-            or not verify_password(payload.password, user["password_hash"])
-        ):
+        if not user or not verify_password(payload.password, user["password_hash"]):
             account_lockout.record_failure(payload.email)
             _record_audit(
                 request,
@@ -651,6 +881,27 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Email hoặc mật khẩu không chính xác.",
+            )
+
+        lock_info = db.evaluate_user_lock_state(user)
+        if lock_info is not None:
+            account_lockout.clear(payload.email)
+            _record_audit(
+                request,
+                actor=str(user["email"]),
+                actor_role=str(user["role"]),
+                action="auth.login_blocked_locked",
+                target_type="user",
+                target_id=str(user["id"]),
+                details={
+                    "scope": lock_info["scope"],
+                    "reason": lock_info["reason"],
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=lock_info,
+                headers={"X-Account-Locked": "1"},
             )
 
         account_lockout.clear(payload.email)
@@ -720,11 +971,19 @@ def create_app(db_path: str | None = None) -> FastAPI:
             )
 
         user = db.get_user_by_id(int(rot["user_id"]))
-        if not user or not user.get("is_active"):
+        if not user:
             _clear_auth_cookies(response)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Tài khoản đã bị vô hiệu hóa.",
+            )
+        lock_info = db.evaluate_user_lock_state(user)
+        if lock_info is not None:
+            _clear_auth_cookies(response)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=lock_info,
+                headers={"X-Account-Locked": "1"},
             )
 
         new_access = create_access_token(user)
@@ -759,13 +1018,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
         )
         return {"status": "logged_out"}
 
-    @app.post("/api/v1/auth/register-trial", tags=["Auth"])
-    def auth_register_trial(
-        payload: RegisterTrialRequest,
+    @app.post("/api/v1/auth/register", tags=["Auth"])
+    def auth_register(
+        payload: RegisterAccountRequest,
         request: Request,
         response: Response,
     ) -> dict[str, Any]:
-        """Self-service 14-day trial signup creating an Owner, first shop, and trial quota."""
+        """Self-service account signup creating a permanent Owner and isolated workspace."""
         if os.getenv("ECOMREVIEW_ALLOW_SELF_SIGNUP", "true").strip().lower() not in {
             "true",
             "1",
@@ -773,10 +1032,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
         }:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Tính năng tự đăng ký dùng thử hiện đang tạm khóa.",
+                detail="Tính năng tự đăng ký tài khoản hiện đang tạm khóa.",
             )
         rate_limiter.check(
-            f"register_trial:{client_ip_from_request(request)}", max_requests=10, window_seconds=300
+            f"register:{client_ip_from_request(request)}", max_requests=10, window_seconds=300
         )
 
         clean_email = payload.email.strip().lower()
@@ -811,58 +1070,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
             role="owner",
             allowed_shops=[clean_slug],
         )
-        trial_plan = PLAN_CATALOG["trial"]
-        trial_end = (datetime.now(timezone.utc) + timedelta(days=14)).isoformat()
-        subscription = db.upsert_tenant_subscription(
-            tenant_key=clean_slug,
-            plan_code="trial",
-            status="TRIAL",
-            monthly_llm_review_limit=trial_plan["monthly_llm_review_limit"],
-            max_shops=trial_plan["max_shops"],
-            max_users=trial_plan["max_users"],
-            overage_policy="fallback_b1",
-            trial_ends_at=trial_end,
-            notes="Self-service 14-day trial",
-            updated_by=clean_email,
-        )
-
-        if payload.seed_sample_data:
-            today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            starter_reviews = [
-                {
-                    "review_id": f"{clean_slug}_demo_1",
-                    "platform": "shopee",
-                    "shop": clean_slug,
-                    "product": "san_pham_chu_luc",
-                    "rating": 2,
-                    "text": "Đóng gói hơi móp hộp, giao hàng chậm hơn dự kiến nhưng chất liệu ổn.",
-                    "created_at": today_s,
-                },
-                {
-                    "review_id": f"{clean_slug}_demo_2",
-                    "platform": "tiktok",
-                    "shop": clean_slug,
-                    "product": "san_pham_chu_luc",
-                    "rating": 5,
-                    "text": "Kiểu dáng màu sắc đẹp y hình, giá cả hợp lý đáng tiền lắm ạ.",
-                    "created_at": today_s,
-                },
-                {
-                    "review_id": f"{clean_slug}_demo_3",
-                    "platform": "shopee",
-                    "shop": clean_slug,
-                    "product": "san_pham_chu_luc",
-                    "rating": 5,
-                    "text": "Shop tư vấn nhiệt tình, sản phẩm dùng tiện lợi rất hài lòng.",
-                    "created_at": today_s,
-                },
-            ]
-            ingest_review_batch(
-                db=db,
-                reviews=starter_reviews,
-                scenario_tag=clean_slug,
-                analyzer_method="b1_rule",
-            )
 
         token = create_access_token(user)
         raw_refresh, refresh_hash = generate_refresh_token()
@@ -877,11 +1084,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
             request,
             actor=clean_email,
             actor_role="owner",
-            action="auth.register_trial",
+            action="auth.register",
             scenario_tag=clean_slug,
             target_type="pilot_shop",
             target_id=clean_slug,
-            details={"industry": norm_ind, "plan_code": "trial"},
+            details={"industry": norm_ind},
         )
         return {
             "status": "registered",
@@ -896,7 +1103,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "name": shop["name"],
                 "industry": shop["industry"],
             },
-            "subscription": subscription,
         }
 
     @app.post("/api/v1/auth/change-password", tags=["Auth"])
@@ -953,12 +1159,35 @@ def create_app(db_path: str | None = None) -> FastAPI:
         """List supported multi-industry Playbook templates and aspect labels."""
         return {"industries": list_industry_templates()}
 
+    @app.get("/api/v1/shop-types", tags=["Pilot Management"])
+    def get_shop_types(
+        principal: AuthPrincipal = Depends(get_current_principal),
+    ) -> dict[str, Any]:
+        """List all 5 canonical shop types and their capabilities."""
+        return {"shop_types": list_shop_types()}
+
     @app.get("/api/v1/shops", tags=["Pilot Management"])
-    def list_shops(principal: AuthPrincipal = Depends(get_current_principal)) -> dict[str, Any]:
-        """List active Pilot shops accessible to the authenticated user."""
+    def list_shops(
+        shop_type: str | None = Query(default=None),
+        principal: AuthPrincipal = Depends(get_current_principal),
+    ) -> dict[str, Any]:
+        """List active Pilot shops accessible to the authenticated user with Hub summaries."""
         db = _get_db()
-        allowed = None if principal.is_admin else principal.allowed_shops
-        shops = db.list_pilot_shops(allowed_slugs=allowed)
+        if principal.is_admin:
+            shops = db.list_pilot_shops(shop_type=shop_type)
+        elif principal.role == "owner" and principal.user_id is not None:
+            by_allowed = db.list_pilot_shops(
+                allowed_slugs=principal.allowed_shops, shop_type=shop_type
+            )
+            by_owner = db.list_pilot_shops(owner_id=principal.user_id, shop_type=shop_type)
+            merged_map: dict[str, dict[str, Any]] = {}
+            for item in [*by_allowed, *by_owner]:
+                merged_map[str(item["slug"])] = item
+            shops = list(merged_map.values())
+        else:
+            shops = db.list_pilot_shops(allowed_slugs=principal.allowed_shops, shop_type=shop_type)
+
+        summaries = db.get_shops_hub_summaries([str(s["slug"]) for s in shops])
         sanitized = []
         for s in shops:
             acfg = dict(s.get("alert_config") or {})
@@ -967,7 +1196,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
             )
             acfg["telegram_bot_token_configured"] = has_tg
             acfg["telegram_bot_token"] = ""
-            sanitized.append({**s, "alert_config": acfg})
+            sanitized.append(
+                {
+                    **s,
+                    "alert_config": acfg,
+                    "hub_summary": summaries.get(str(s["slug"]), {}),
+                }
+            )
         return {"count": len(sanitized), "shops": sanitized}
 
     @app.post("/api/v1/shops", tags=["Pilot Management"])
@@ -978,11 +1213,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         """Register a new Pilot shop workspace (Admin only)."""
         db = _get_db()
+        raw_slug = payload.slug or re.sub(r"[^a-zA-Z0-9_\-]", "_", payload.name.strip().lower())
+        clean_slug = re.sub(r"[^a-zA-Z0-9_\-]", "_", raw_slug.strip().lower())[:64]
+        inferred_type = payload.shop_type or (
+            payload.platforms[0] if payload.platforms else "shopee"
+        )
+        norm_type = normalize_shop_type(inferred_type, default="shopee")
         shop = db.create_pilot_shop(
-            slug=payload.slug,
+            slug=clean_slug,
             name=payload.name,
             industry=normalize_industry(payload.industry),
-            platforms=payload.platforms,
+            shop_type=norm_type,
+            platforms=[norm_type],
         )
         _record_audit(
             request,
@@ -992,8 +1234,41 @@ def create_app(db_path: str | None = None) -> FastAPI:
             scenario_tag=shop["slug"],
             target_type="pilot_shop",
             target_id=shop["slug"],
+            details={"shop_type": norm_type},
         )
         return shop
+
+    @app.patch("/api/v1/shops/{slug}/status", tags=["Pilot Management"])
+    def update_shop_status(
+        slug: str,
+        payload: UpdateShopStatusRequest,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_roles("admin")),
+    ) -> dict[str, Any]:
+        """Activate or suspend a Pilot shop tenant without deleting data (Admin only)."""
+        db = _get_db()
+        updated = db.set_pilot_shop_active(
+            slug=slug,
+            is_active=payload.is_active,
+            locked_reason=payload.reason,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Shop '{slug}' not found")
+        _record_audit(
+            request,
+            actor=principal.email,
+            actor_role=principal.role,
+            action="shop.status_update",
+            scenario_tag=updated["slug"],
+            target_type="pilot_shop",
+            target_id=updated["slug"],
+            details={
+                "is_active": payload.is_active,
+                "reason": updated.get("locked_reason"),
+                "revoked_user_ids": updated.get("revoked_user_ids", []),
+            },
+        )
+        return updated
 
     @app.patch("/api/v1/shops/{slug}/alerts", tags=["Pilot Management"])
     def update_shop_alerts(
@@ -1018,6 +1293,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
             patch["telegram_chat_id"] = payload.telegram_chat_id.strip()
         if payload.auto_reply_5star_enabled is not None:
             patch["auto_reply_5star_enabled"] = bool(payload.auto_reply_5star_enabled)
+        if payload.auto_plan_enabled is not None:
+            patch["auto_plan_enabled"] = bool(payload.auto_plan_enabled)
+        if payload.auto_plan_cooldown_hours is not None:
+            patch["auto_plan_cooldown_hours"] = int(payload.auto_plan_cooldown_hours)
         if payload.webhook_format is not None:
             fmt = payload.webhook_format.strip().lower()
             if fmt not in VALID_WEBHOOK_FORMATS:
@@ -1088,6 +1367,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             slug,
             industry=norm_ind,
             brand_voice=bv_patch if bv_patch else None,
+            platforms=payload.platforms,
         )
         if not updated:
             raise HTTPException(status_code=404, detail=f"Shop '{slug}' not found.")
@@ -1188,7 +1468,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def update_alert_history_status(
         dispatch_id: int,
         payload: AlertStatusUpdateRequest,
-        principal: AuthPrincipal = Depends(get_current_principal),
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> dict[str, Any]:
         """Acknowledge or resolve a dispatched alert."""
         target = payload.status.strip().upper()
@@ -1253,8 +1533,41 @@ def create_app(db_path: str | None = None) -> FastAPI:
         principal: AuthPrincipal = Depends(require_roles("admin")),
     ) -> dict[str, Any]:
         """Activate or suspend a user; suspending immediately invalidates existing tokens."""
+        if principal.user_id is not None and principal.user_id == user_id and not payload.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không thể tự khóa tài khoản đang đăng nhập.",
+            )
         db = _get_db()
-        updated = db.set_user_active(user_id=user_id, is_active=payload.is_active)
+        target = db.get_user_by_id(user_id)
+        if not target:
+            raise HTTPException(status_code=404, detail=f"User {user_id} not found")
+        if (
+            not payload.is_active
+            and str(target.get("role", "")).lower() == "admin"
+            and target.get("is_active")
+            and db.count_active_admins() <= 1
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không thể khóa tài khoản quản trị viên (Admin) hoạt động cuối cùng.",
+            )
+        if payload.is_active and target.get("locked_by_owner_id") is not None:
+            owner_row = db.get_user_by_id(int(target["locked_by_owner_id"]))
+            if owner_row and not owner_row.get("is_active"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Không thể mở khóa CSKH này khi Chủ shop ({owner_row['email']}) "
+                        "vẫn đang bị khóa. Hãy mở khóa tài khoản Chủ shop trước."
+                    ),
+                )
+        updated = db.set_user_active(
+            user_id=user_id,
+            is_active=payload.is_active,
+            locked_reason=payload.reason,
+            cascade_owner=True,
+        )
         if not updated:
             raise HTTPException(status_code=404, detail=f"User {user_id} not found")
         _record_audit(
@@ -1264,9 +1577,96 @@ def create_app(db_path: str | None = None) -> FastAPI:
             action="user.status_update",
             target_type="user",
             target_id=str(user_id),
-            details={"is_active": payload.is_active},
+            details={
+                "is_active": payload.is_active,
+                "reason": updated.get("locked_reason"),
+                "cascaded_cskh_ids": [c["id"] for c in updated.get("cascaded_cskh", [])],
+                "restored_cskh_ids": [c["id"] for c in updated.get("restored_cskh", [])],
+            },
         )
         return updated
+
+    @app.patch("/api/v1/users/{user_id}", tags=["Pilot Management"])
+    def update_user_admin_endpoint(
+        user_id: int,
+        payload: AdminUpdateUserRequest,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_roles("admin")),
+    ) -> dict[str, Any]:
+        """Update user name, role, and allowed shops with Last Active Admin Guard."""
+        db = _get_db()
+        target = db.get_user_by_id(user_id)
+        if not target:
+            raise HTTPException(status_code=404, detail=f"User {user_id} not found")
+
+        old_role = str(target.get("role") or "owner").lower()
+        new_role = payload.role.strip().lower() if payload.role is not None else old_role
+        if new_role not in VALID_ROLES:
+            raise HTTPException(
+                status_code=400, detail=f"role must be one of {sorted(VALID_ROLES)}"
+            )
+        if principal.user_id is not None and principal.user_id == user_id and new_role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không thể tự hạ quyền tài khoản đang đăng nhập.",
+            )
+        if (
+            old_role == "admin"
+            and new_role != "admin"
+            and target.get("is_active")
+            and db.count_active_admins() <= 1
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không thể hạ quyền tài khoản quản trị viên (Admin) hoạt động cuối cùng.",
+            )
+
+        updated = db.update_user_admin(
+            user_id=user_id,
+            full_name=payload.full_name,
+            role=new_role,
+            allowed_shops=payload.allowed_shops,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"User {user_id} not found")
+        _record_audit(
+            request,
+            actor=principal.email,
+            actor_role=principal.role,
+            action="user.update",
+            target_type="user",
+            target_id=str(user_id),
+            details={
+                "email": updated["email"],
+                "role": updated["role"],
+                "allowed_shops": updated["allowed_shops"],
+            },
+        )
+        return updated
+
+    @app.post("/api/v1/users/{user_id}/reset-password", tags=["Pilot Management"])
+    def reset_user_password_admin(
+        user_id: int,
+        payload: AdminResetPasswordRequest,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_roles("admin")),
+    ) -> dict[str, Any]:
+        """Reset a user's password and immediately revoke all previous sessions (Admin only)."""
+        db = _get_db()
+        target = db.get_user_by_id(user_id)
+        if not target:
+            raise HTTPException(status_code=404, detail=f"User {user_id} not found")
+        db.update_user_password(user_id, hash_password(payload.new_password))
+        _record_audit(
+            request,
+            actor=principal.email,
+            actor_role=principal.role,
+            action="user.reset_password",
+            target_type="user",
+            target_id=str(user_id),
+            details={"email": target["email"]},
+        )
+        return {"status": "password_reset", "user_id": user_id}
 
     @app.get("/api/v1/team/users", tags=["Pilot Management"])
     def list_team_users(
@@ -1322,7 +1722,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         detail="Email này thuộc quyền quản lý khác hoặc có vai trò cao hơn CSKH.",
                     )
             else:
-                sub = resolve_subscription(db, [*principal.allowed_shops, principal.email])
+                max_users = get_workspace_capacity_limits()["max_users_per_workspace"]
                 owner_shops = set(principal.allowed_shops)
                 cur_team = [
                     u
@@ -1333,12 +1733,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         and set(u.get("allowed_shops") or []).issubset(owner_shops)
                     )
                 ]
-                if len(cur_team) >= int(sub.get("max_users") or 3):
+                if len(cur_team) >= max_users:
                     raise HTTPException(
-                        status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                        status_code=status.HTTP_400_BAD_REQUEST,
                         detail=(
-                            f"Đã đạt giới hạn {sub['max_users']} tài khoản của gói "
-                            f"{sub['plan_code'].upper()}. Vui lòng nâng cấp gói để thêm nhân sự."
+                            f"Đã đạt giới hạn kỹ thuật {max_users} tài khoản "
+                            "cho mỗi không gian làm việc."
                         ),
                     )
         else:
@@ -1373,6 +1773,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
         principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> dict[str, Any]:
         """Allow an Owner to activate/suspend their own CSKH staff (revoking tokens)."""
+        if principal.user_id is not None and principal.user_id == user_id and not payload.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không thể tự khóa tài khoản đang đăng nhập.",
+            )
         db = _get_db()
         target_user = db.get_user_by_id(user_id)
         if not target_user:
@@ -1390,7 +1795,19 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     detail="Bạn không có quyền thay đổi trạng thái tài khoản này.",
                 )
 
-        updated = db.set_user_active(user_id=user_id, is_active=payload.is_active)
+        if payload.is_active and target_user.get("locked_by_owner_id") is not None:
+            owner_row = db.get_user_by_id(int(target_user["locked_by_owner_id"]))
+            if owner_row and not owner_row.get("is_active"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Không thể mở khóa CSKH này khi Chủ shop vẫn đang bị khóa.",
+                )
+
+        updated = db.set_user_active(
+            user_id=user_id,
+            is_active=payload.is_active,
+            locked_reason=payload.reason,
+        )
         _record_audit(
             request,
             actor=principal.email,
@@ -1398,9 +1815,164 @@ def create_app(db_path: str | None = None) -> FastAPI:
             action="team.user_status_update",
             target_type="user",
             target_id=str(user_id),
-            details={"is_active": payload.is_active},
+            details={
+                "is_active": payload.is_active,
+                "reason": updated.get("locked_reason") if updated else None,
+            },
         )
         return updated
+
+    @app.patch("/api/v1/team/users/{user_id}", tags=["Pilot Management"])
+    def update_team_user(
+        user_id: int,
+        payload: TeamUpdateUserRequest,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
+    ) -> dict[str, Any]:
+        """Allow an Owner to update CSKH staff name or assigned shops within their workspace."""
+        db = _get_db()
+        target_user = db.get_user_by_id(user_id)
+        if not target_user:
+            raise HTTPException(status_code=404, detail=f"User {user_id} not found")
+
+        clean_shops: list[str] | None = None
+        if payload.allowed_shops is not None:
+            clean_shops = list(
+                dict.fromkeys(str(s).strip() for s in payload.allowed_shops if str(s).strip())
+            )
+
+        if not principal.is_admin:
+            t_shops = set(target_user.get("allowed_shops") or [])
+            if (
+                str(target_user["role"]).lower() != "cskh"
+                or not t_shops
+                or not t_shops.issubset(set(principal.allowed_shops))
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Bạn không có quyền chỉnh sửa tài khoản này.",
+                )
+            if clean_shops is not None and (
+                not clean_shops or not set(clean_shops).issubset(set(principal.allowed_shops))
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Chỉ được phân quyền nhân viên cho các gian hàng thuộc sở hữu của bạn.",
+                )
+
+        updated = db.update_user_admin(
+            user_id=user_id,
+            full_name=payload.full_name,
+            role=None,
+            allowed_shops=clean_shops,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"User {user_id} not found")
+        _record_audit(
+            request,
+            actor=principal.email,
+            actor_role=principal.role,
+            action="team.user_update",
+            target_type="user",
+            target_id=str(user_id),
+            details={"allowed_shops": updated["allowed_shops"]},
+        )
+        return updated
+
+    @app.post("/api/v1/team/users/{user_id}/reset-password", tags=["Pilot Management"])
+    def reset_team_user_password(
+        user_id: int,
+        payload: AdminResetPasswordRequest,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
+    ) -> dict[str, Any]:
+        """Allow an Owner to reset password for their own CSKH staff (revoking old tokens)."""
+        db = _get_db()
+        target_user = db.get_user_by_id(user_id)
+        if not target_user:
+            raise HTTPException(status_code=404, detail=f"User {user_id} not found")
+
+        if not principal.is_admin:
+            t_shops = set(target_user.get("allowed_shops") or [])
+            if (
+                str(target_user["role"]).lower() != "cskh"
+                or not t_shops
+                or not t_shops.issubset(set(principal.allowed_shops))
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Bạn không có quyền đặt lại mật khẩu cho tài khoản này.",
+                )
+
+        db.update_user_password(user_id, hash_password(payload.new_password))
+        _record_audit(
+            request,
+            actor=principal.email,
+            actor_role=principal.role,
+            action="team.user_reset_password",
+            target_type="user",
+            target_id=str(user_id),
+            details={"email": target_user["email"]},
+        )
+        return {"status": "password_reset", "user_id": user_id}
+
+    @app.get("/api/v1/team/cskh-performance", tags=["Pilot Management"])
+    def get_team_cskh_performance(
+        scenario_tag: str | None = Query(default=None),
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
+    ) -> dict[str, Any]:
+        """Return deterministic CSKH reply throughput & G1-G6 pass rate for authorized shops."""
+        db = _get_db()
+        if scenario_tag:
+            assert_shop_access(principal, scenario_tag)
+            target_slugs = [scenario_tag]
+        else:
+            allowed = None if principal.is_admin else principal.allowed_shops
+            target_slugs = [s["slug"] for s in db.list_pilot_shops(allowed_slugs=allowed)]
+        staff = db.get_cskh_staff_performance(target_slugs)
+        return {"scoped_shops": target_slugs, "staff": staff}
+
+    @app.get("/api/v1/team/cskh-workload", tags=["Pilot Management"])
+    def get_team_cskh_workload(
+        scenario_tag: str = Query(default="real_shop"),
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
+    ) -> dict[str, Any]:
+        """Return active CSKH staff for a shop along with their current open case count."""
+        assert_shop_access(principal, scenario_tag)
+        db = _get_db()
+        staff = db.get_cskh_workload_for_shop(scenario_tag)
+        return {"scenario_tag": scenario_tag, "staff": staff}
+
+    @app.get("/api/v1/notifications", tags=["Customer Care"])
+    def list_my_notifications(
+        limit: int = Query(default=30, ge=1, le=100),
+        unread_only: bool = Query(default=False),
+        principal: AuthPrincipal = Depends(get_current_principal),
+    ) -> dict[str, Any]:
+        """Fetch in-app notifications and unread count for the authenticated user."""
+        if principal.user_id is None:
+            return {"unread_count": 0, "notifications": []}
+        db = _get_db()
+        return db.list_notifications(
+            recipient_user_id=principal.user_id,
+            limit=limit,
+            unread_only=unread_only,
+        )
+
+    @app.post("/api/v1/notifications/read", tags=["Customer Care"])
+    def mark_my_notifications_read(
+        payload: NotificationReadRequest,
+        principal: AuthPrincipal = Depends(get_current_principal),
+    ) -> dict[str, Any]:
+        """Mark one or all in-app notifications as read."""
+        if principal.user_id is None:
+            return {"marked_count": 0}
+        db = _get_db()
+        marked = db.mark_notifications_read(
+            recipient_user_id=principal.user_id,
+            notification_id=payload.notification_id,
+        )
+        return {"marked_count": marked}
 
     @app.post("/api/v1/workspace/shops", tags=["Pilot Management"])
     def create_workspace_shop(
@@ -1409,9 +1981,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
         response: Response,
         principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> dict[str, Any]:
-        """Create a new shop within the Owner/Agency workspace plan limits."""
+        """Create a new isolated single-type shop within the Owner's workspace."""
         db = _get_db()
-        clean_slug = re.sub(r"[^a-zA-Z0-9_\-]", "_", payload.slug.strip().lower())[:64]
+        raw_slug = (payload.slug or "").strip()
+        if not raw_slug:
+            base = re.sub(r"[^a-z0-9]+", "_", payload.name.strip().lower()).strip("_")[:48]
+            raw_slug = f"{base or 'shop'}_{secrets.token_hex(2)}"
+        clean_slug = re.sub(r"[^a-zA-Z0-9_\-]", "_", raw_slug.lower()).strip("_")[:64]
         if len(clean_slug) < 2:
             raise HTTPException(status_code=400, detail="Mã gian hàng phải có ít nhất 2 ký tự.")
         if db.get_pilot_shop(clean_slug):
@@ -1421,30 +1997,64 @@ def create_app(db_path: str | None = None) -> FastAPI:
             )
 
         if not principal.is_admin:
-            sub = resolve_subscription(db, [*principal.allowed_shops, principal.email])
+            max_shops = get_workspace_capacity_limits()["max_shops_per_workspace"]
             current_shops = db.list_pilot_shops(allowed_slugs=principal.allowed_shops)
-            if len(current_shops) >= int(sub.get("max_shops") or 2):
+            if len(current_shops) >= max_shops:
                 raise HTTPException(
-                    status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                    detail=(
-                        f"Đã đạt giới hạn {sub['max_shops']} gian hàng của gói "
-                        f"{sub['plan_code'].upper()}. Vui lòng nâng cấp lên Pro hoặc Agency."
-                    ),
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(f"Đã đạt giới hạn kỹ thuật {max_shops} gian hàng cho mỗi tài khoản."),
                 )
 
+        inferred_type = payload.shop_type or (
+            payload.platforms[0] if payload.platforms else "shopee"
+        )
+        norm_type = normalize_shop_type(inferred_type, default="shopee")
         norm_ind = normalize_industry(payload.industry)
+
+        safe_webhook_url = ""
+        if (
+            norm_type == "website"
+            and payload.reply_webhook_url
+            and payload.reply_webhook_url.strip()
+        ):
+            try:
+                safe_webhook_url = validate_webhook_url(payload.reply_webhook_url.strip())
+            except ValueError as ve:
+                raise HTTPException(
+                    status_code=400, detail=f"URL Webhook không hợp lệ: {ve}"
+                ) from ve
+
         shop = db.create_pilot_shop(
             slug=clean_slug,
             name=payload.name,
             industry=norm_ind,
-            platforms=payload.platforms,
+            shop_type=norm_type,
+            owner_id=principal.user_id if not principal.is_admin else None,
+            platforms=[norm_type],
         )
+
+        if (
+            norm_type == "offline_store"
+            and payload.initial_branch_name
+            and payload.initial_branch_name.strip()
+        ):
+            db.create_offline_branch(
+                clean_slug,
+                name=payload.initial_branch_name.strip(),
+                address=str(payload.initial_branch_address or "").strip(),
+            )
+        elif norm_type == "website" and safe_webhook_url:
+            db.upsert_website_bridge_config(clean_slug, reply_webhook_url=safe_webhook_url)
 
         if not principal.is_admin:
             user_rec = db.get_user_by_email(principal.email, include_hash=False)
             if user_rec:
                 new_allowed = [*user_rec["allowed_shops"], clean_slug]
-                updated_user = db.update_user_allowed_shops(int(user_rec["id"]), new_allowed)
+                updated_user = db.update_user_allowed_shops(
+                    int(user_rec["id"]),
+                    new_allowed,
+                    assigned_by_owner_id=principal.user_id,
+                )
                 if updated_user:
                     new_token = create_access_token(updated_user)
                     response.set_cookie(
@@ -1465,7 +2075,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             scenario_tag=clean_slug,
             target_type="pilot_shop",
             target_id=clean_slug,
-            details={"industry": norm_ind},
+            details={"industry": norm_ind, "shop_type": norm_type},
         )
         return shop
 
@@ -1537,6 +2147,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/v1/audit-logs", tags=["Pilot Management"])
     def get_audit_logs(
         scenario_tag: str | None = Query(default=None),
+        actor_role: str | None = Query(default=None),
+        search: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
         principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> dict[str, Any]:
@@ -1550,6 +2162,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
             scenario_tag=scenario_tag,
             allowed_shops=allowed,
             limit=limit,
+            actor_role=actor_role,
+            search=search,
         )
         return {"count": len(logs), "logs": logs}
 
@@ -1593,13 +2207,22 @@ def create_app(db_path: str | None = None) -> FastAPI:
         slug: str,
         principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> dict[str, Any]:
-        """List active two-way Shopee / TikTok Shop OAuth connections for a shop."""
+        """List active channel connectors (OAuth marketplaces + Google Maps/Facebook/Sheets)."""
         assert_shop_access(principal, slug)
         items = _get_db().list_marketplace_connections(scenario_tag=slug, include_tokens=False)
         by_plat = {c["platform"]: c for c in items}
+        capabilities = {}
+        for p in SUPPORTED_PLATFORMS:
+            cls = get_connector_class(p)
+            capabilities[p] = {
+                "auth_mode": getattr(cls, "auth_mode", "oauth"),
+                "supports_reply": bool(getattr(cls, "supports_reply", True)),
+            }
         return {
             "scenario_tag": slug,
             "supported_platforms": list(SUPPORTED_PLATFORMS),
+            "oauth_platforms": list(OAUTH_PLATFORMS),
+            "capabilities": capabilities,
             "connections": items,
             "platforms": {p: by_plat.get(p) for p in SUPPORTED_PLATFORMS},
         }
@@ -1614,6 +2237,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
         """Generate a signed OAuth 2.0 authorization URL for Shopee or TikTok Shop."""
         assert_shop_access(principal, slug)
         clean_plat = platform.strip().lower()
+        if clean_plat not in OAUTH_PLATFORMS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Kênh '{clean_plat}' sử dụng cấu hình thủ công (API Key / Token / URL) "
+                    f"qua endpoint /manual thay vì OAuth."
+                ),
+            )
         try:
             conn_cls = get_connector_class(clean_plat)
         except ValueError as exc:
@@ -1695,6 +2326,73 @@ def create_app(db_path: str | None = None) -> FastAPI:
             target_id=f"{slug}:{clean_plat}",
             details={"external_shop_id": saved["external_shop_id"]},
         )
+        accept_header = (request.headers.get("accept") or "").lower()
+        if "text/html" in accept_header and "application/json" not in accept_header:
+            plat_label = "Shopee" if clean_plat == "shopee" else "TikTok Shop"
+            safe_shop = html.escape(str(saved.get("external_shop_id") or ""))
+            safe_name = html.escape(str(saved.get("shop_name") or slug))
+            safe_plat_js = json.dumps(clean_plat)
+            html_body = f"""<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Đã kết nối {plat_label} — EcomReview AI</title>
+  <style>
+    body {{
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #f8fafc; color: #0f172a;
+      display: flex; align-items: center; justify-content: center;
+      min-height: 100vh; margin: 0; padding: 16px;
+    }}
+    .card {{
+      max-width: 440px; width: 100%; background: #fff;
+      border: 1px solid #e2e8f0; border-radius: 20px; padding: 28px;
+      box-shadow: 0 12px 30px rgba(15, 23, 42, 0.08); text-align: center;
+    }}
+    .badge {{
+      display: inline-block; background: #dcfce7; color: #15803d;
+      font-weight: 700; font-size: 12px; padding: 4px 12px;
+      border-radius: 999px; margin-bottom: 12px;
+    }}
+    h1 {{ font-size: 18px; margin: 0 0 8px; }}
+    p {{ font-size: 13px; color: #475569; line-height: 1.6; margin: 0 0 18px; }}
+    code {{ background: #f1f5f9; padding: 2px 6px; border-radius: 6px; font-size: 12px; }}
+    .actions {{ display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }}
+    button, a {{
+      font-size: 13px; font-weight: 600; padding: 9px 16px;
+      border-radius: 10px; cursor: pointer; text-decoration: none;
+    }}
+    button {{ background: #4f46e5; color: #fff; border: none; }}
+    a {{ background: #f1f5f9; color: #334155; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">Kết nối thành công</div>
+    <h1>Đã ủy quyền {plat_label}</h1>
+    <p>
+      Gian hàng <strong>{safe_name}</strong> (ID: <code>{safe_shop}</code>)
+      đã được liên kết với EcomReview AI. Bạn có thể đóng tab này và quay lại cài đặt.
+    </p>
+    <div class="actions">
+      <button type="button" onclick="window.close()">Đóng tab này</button>
+      <a href="/overview">Về bảng điều hành</a>
+    </div>
+  </div>
+  <script>
+    try {{
+      if (window.opener) {{
+        window.opener.postMessage(
+          {{ type: 'ecomreview:oauth-connected', platform: {safe_plat_js} }},
+          window.location.origin
+        );
+      }}
+    }} catch (e) {{}}
+  </script>
+</body>
+</html>"""
+            return HTMLResponse(content=html_body, status_code=200)
         return {"status": "connected", "connection": saved}
 
     @app.post("/api/v1/shops/{slug}/connectors/{platform}/manual", tags=["Integrations"])
@@ -1710,6 +2408,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
         clean_plat = platform.strip().lower()
         if clean_plat not in SUPPORTED_PLATFORMS:
             raise HTTPException(status_code=400, detail=f"Unsupported platform '{platform}'.")
+        if len(payload.access_token.strip()) < 4:
+            raise HTTPException(
+                status_code=400,
+                detail="access_token / API key phải có tối thiểu 4 ký tự.",
+            )
         db = _get_db()
         if not db.get_pilot_shop(slug):
             db.create_pilot_shop(slug=slug, name=slug)
@@ -1726,6 +2429,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             shop_name=payload.shop_name,
             auto_sync_enabled=payload.auto_sync_enabled,
             sync_interval_minutes=payload.sync_interval_minutes,
+            config_json=payload.config_json,
         )
         _record_audit(
             request,
@@ -1804,7 +2508,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
             platform=clean_plat,
             analyzer_method=req.analyzer_method,
             limit=req.limit,
-            db_path=resolved_db_path,
         )
         _record_audit(
             request,
@@ -1926,7 +2629,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
             scenario_tag=shop_slug,
             reviews=raw_reviews[:MAX_ASYNC_UPLOAD_ROWS],
             analyzer_method=analyzer_method,
-            db_path=resolved_db_path,
         )
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
@@ -2029,6 +2731,23 @@ def create_app(db_path: str | None = None) -> FastAPI:
         rate_limiter.check(f"upload:{principal.email}", max_requests=30, window_seconds=60)
         _validate_analyzer_method(payload.analyzer_method)
         db = _get_db()
+        shop_rec = db.get_pilot_shop(payload.scenario_tag, include_secret=False)
+        eff_shop_type = normalize_shop_type(shop_rec["shop_type"]) if shop_rec else None
+        if eff_shop_type and not is_manual_entry_allowed(eff_shop_type):
+            has_manual_item = payload.manual_entry or any(
+                str(item.source or "").strip().lower() == "manual" for item in payload.reviews
+            )
+            if has_manual_item:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Loại shop '{eff_shop_type}' không cho phép nhập từng đánh giá thủ công. "
+                        "Vui lòng đồng bộ từ sàn/API hoặc nạp qua tệp Excel/CSV."
+                    ),
+                )
+        _enforce_engine_quota(
+            db, payload.scenario_tag, payload.analyzer_method, len(payload.reviews)
+        )
         job_id = db.log_job_start(
             job_type="reviews_upload",
             scenario_tag=payload.scenario_tag,
@@ -2041,31 +2760,38 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
         try:
             review_dicts = [item.model_dump() for item in payload.reviews]
+            if eff_shop_type:
+                for rd in review_dicts:
+                    rd["platform"] = eff_shop_type
             ingest_res = ingest_review_batch(
                 db=db,
                 reviews=review_dicts,
                 scenario_tag=payload.scenario_tag,
                 analyzer_method=payload.analyzer_method,
+                shop_type=eff_shop_type,
             )
-            notify_critical_reviews(db=db, scenario_tag=payload.scenario_tag, reviews=review_dicts)
+            try:
+                notify_critical_reviews(
+                    db=db, scenario_tag=payload.scenario_tag, reviews=review_dicts
+                )
+            except Exception as alert_exc:
+                logger.warning(
+                    "Critical alert dispatch skipped/failed for %s: %s",
+                    payload.scenario_tag,
+                    alert_exc,
+                )
             db.log_job_complete(job_id, status="completed", details=ingest_res)
             return {
                 "job_id": job_id,
                 "scenario_tag": payload.scenario_tag,
                 "inserted_count": ingest_res["inserted_count"],
                 "analyzer_method": ingest_res["analyzer_method"],
+                "fallback_triggered": ingest_res.get("fallback_triggered", False),
+                "analyzer_breakdown": ingest_res.get("analyzer_breakdown", {}),
+                "switch_reasons": ingest_res.get("switch_reasons", []),
+                "ai_optimization_stats": ingest_res.get("ai_optimization_stats", {}),
                 "status": "completed",
             }
-        except QuotaExceededError as qe:
-            db.log_job_complete(
-                job_id,
-                status="failed",
-                details={"scenario_tag": payload.scenario_tag, "error": qe.detail},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                detail=qe.detail,
-            ) from qe
         except Exception as e:
             db.log_job_complete(
                 job_id,
@@ -2087,8 +2813,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         scenario_tag: str = Form(default="real_shop"),
         analyzer_method: str = Form(default="b1_rule"),
         platform: str = Form(default="shopee"),
-        shop: str = Form(default="shop_aomua"),
-        product: str = Form(default="ao_mua_da_ca"),
+        shop: str = Form(default=""),
+        product: str = Form(default=""),
+        preset: str = Form(default="generic"),
         async_mode: bool = Form(default=False),
         principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> Any:
@@ -2103,23 +2830,36 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 detail="Kích thước tệp vượt quá giới hạn 5 MB.",
             )
 
+        db = _get_db()
+        shop_rec = db.get_pilot_shop(scenario_tag, include_secret=False)
+        eff_shop_type = normalize_shop_type(shop_rec["shop_type"]) if shop_rec else None
+        eff_platform = eff_shop_type or platform
         max_rows = MAX_ASYNC_UPLOAD_ROWS if async_mode else MAX_UPLOAD_ROWS
         try:
             valid_reviews, skipped_rows = await run_in_threadpool(
                 parse_review_file,
                 filename=file.filename or "upload.csv",
                 content=content,
-                default_platform=platform,
-                default_shop=shop,
-                default_product=product,
+                default_platform=eff_platform,
+                default_shop=shop.strip() or scenario_tag,
+                default_product=product.strip(),
                 max_rows=max_rows,
+                preset=preset,
             )
         except ValueError as ve:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
-        if async_mode:
+        if eff_shop_type:
+            for item in valid_reviews:
+                item["platform"] = eff_shop_type
+
+        auto_async_threshold = int(os.getenv("ECOMREVIEW_AUTO_ASYNC_THRESHOLD", "200") or 200)
+        eff_async = bool(
+            async_mode or (auto_async_threshold > 0 and len(valid_reviews) > auto_async_threshold)
+        )
+        if eff_async:
             tenant_job_quota.check(scenario_tag)
-        db = _get_db()
+        _enforce_engine_quota(db, scenario_tag, analyzer_method, len(valid_reviews))
         job_id = db.log_job_start(
             job_type="reviews_upload_file",
             scenario_tag=scenario_tag,
@@ -2131,10 +2871,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "processed_count": 0,
                 "skipped_count": len(skipped_rows),
                 "analyzer_method": analyzer_method,
-                "async_mode": async_mode,
+                "async_mode": eff_async,
+                "platform": eff_platform,
             },
         )
-        if async_mode:
+        if eff_async:
             queue_backend = enqueue_background_job(
                 task_ingest_review_batch,
                 background_tasks,
@@ -2143,13 +2884,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 scenario_tag=scenario_tag,
                 reviews=valid_reviews,
                 analyzer_method=analyzer_method,
-                db_path=resolved_db_path,
             )
             return JSONResponse(
                 status_code=status.HTTP_202_ACCEPTED,
                 content={
                     "job_id": job_id,
                     "scenario_tag": scenario_tag,
+                    "platform": eff_platform,
                     "valid_count": len(valid_reviews),
                     "inserted_count": 0,
                     "skipped_count": len(skipped_rows),
@@ -2170,30 +2911,33 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 reviews=valid_reviews,
                 scenario_tag=scenario_tag,
                 analyzer_method=analyzer_method,
+                shop_type=eff_shop_type,
             )
-            await run_in_threadpool(
-                notify_critical_reviews, db=db, scenario_tag=scenario_tag, reviews=valid_reviews
-            )
+            try:
+                await run_in_threadpool(
+                    notify_critical_reviews, db=db, scenario_tag=scenario_tag, reviews=valid_reviews
+                )
+            except Exception as alert_exc:
+                logger.warning(
+                    "Critical alert dispatch skipped/failed for %s: %s",
+                    scenario_tag,
+                    alert_exc,
+                )
             db.log_job_complete(job_id, status="completed", details=ingest_res)
             return {
                 "job_id": job_id,
                 "scenario_tag": scenario_tag,
+                "platform": eff_platform,
                 "inserted_count": ingest_res["inserted_count"],
                 "skipped_count": len(skipped_rows),
                 "skipped_rows": skipped_rows[:20],
                 "analyzer_method": ingest_res["analyzer_method"],
+                "fallback_triggered": ingest_res.get("fallback_triggered", False),
+                "analyzer_breakdown": ingest_res.get("analyzer_breakdown", {}),
+                "switch_reasons": ingest_res.get("switch_reasons", []),
+                "ai_optimization_stats": ingest_res.get("ai_optimization_stats", {}),
                 "status": "completed",
             }
-        except QuotaExceededError as qe:
-            db.log_job_complete(
-                job_id,
-                status="failed",
-                details={"scenario_tag": scenario_tag, "error": qe.detail},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                detail=qe.detail,
-            ) from qe
         except Exception as e:
             db.log_job_complete(
                 job_id,
@@ -2222,6 +2966,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if payload.async_mode:
             tenant_job_quota.check(payload.scenario_tag)
         db = _get_db()
+        with db.get_connection(read_only=True) as conn:
+            unparsed_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM (
+                    SELECT r.review_id FROM reviews r
+                    LEFT JOIN opinions o
+                      ON r.review_id = o.review_id AND r.scenario_tag = o.scenario_tag
+                    WHERE r.scenario_tag = ?
+                    GROUP BY r.review_id, r.scenario_tag
+                    HAVING COUNT(o.id) = 0
+                ) t
+                """,
+                (payload.scenario_tag,),
+            ).fetchone()
+        unparsed_cnt = int(unparsed_row["cnt"] or 0) if unparsed_row else 0
+        _enforce_engine_quota(
+            db, payload.scenario_tag, payload.analyzer_method, max(1, unparsed_cnt)
+        )
         job_id = db.log_job_start(
             job_type="analyze_run",
             scenario_tag=payload.scenario_tag,
@@ -2242,7 +3004,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 scenario_tag=payload.scenario_tag,
                 analyzer_method=payload.analyzer_method,
                 min_n=payload.min_n,
-                db_path=resolved_db_path,
             )
             return JSONResponse(
                 status_code=status.HTTP_202_ACCEPTED,
@@ -2284,7 +3045,149 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "status": "completed",
         }
 
-    # 4. Jobs Audit & Dead-Letter Queue
+    # 4. System Admin Overview, Jobs Audit & Dead-Letter Queue
+    @app.get(
+        "/api/v1/admin/overview",
+        tags=["System"],
+    )
+    def get_admin_overview(
+        month_key: str | None = Query(default=None),
+        principal: AuthPrincipal = Depends(require_roles("admin")),
+    ) -> dict[str, Any]:
+        """Return platform-wide technical overview, security warnings, and tenant quotas."""
+        db = _get_db()
+        eff_month = (month_key or current_month_key()).strip()[:7]
+        snapshot = db.get_admin_platform_snapshot(eff_month)
+        ai_engine = get_ai_engine_capacity()
+        limits = get_workspace_capacity_limits()
+        engine_quotas = get_engine_monthly_quotas()
+        dlq_entries = list_dlq_entries(db=db, limit=50)
+        redis_url = os.getenv("REDIS_URL", "").strip()
+        queue_backend = "redis_rq" if redis_url else "in_memory"
+        allow_self_signup = os.getenv("ECOMREVIEW_ALLOW_SELF_SIGNUP", "true").strip().lower() in {
+            "true",
+            "1",
+            "yes",
+        }
+        is_prod = is_production_env()
+
+        security_warnings: list[dict[str, str]] = []
+        if not is_prod:
+            security_warnings.append(
+                {
+                    "severity": "warning",
+                    "code": "non_production_env",
+                    "message": (
+                        "Hệ thống đang chạy ngoài chế độ production (ECOMREVIEW_ENV != production)."
+                    ),
+                }
+            )
+        if principal.auth_type == "dev_bypass":
+            security_warnings.append(
+                {
+                    "severity": "critical",
+                    "code": "dev_bypass_active",
+                    "message": (
+                        "Chế độ dev_bypass đang mở (không yêu cầu đăng nhập khi không có "
+                        "ECOMREVIEW_API_KEY)."
+                    ),
+                }
+            )
+        if allow_self_signup:
+            security_warnings.append(
+                {
+                    "severity": "info",
+                    "code": "self_signup_enabled",
+                    "message": (
+                        "Tính năng tự đăng ký gian hàng (ECOMREVIEW_ALLOW_SELF_SIGNUP) đang bật."
+                    ),
+                }
+            )
+        if not ai_engine.get("engine_ready"):
+            security_warnings.append(
+                {
+                    "severity": "warning",
+                    "code": "ai_engine_fallback",
+                    "message": (
+                        "Động cơ AI chính chưa sẵn sàng; hệ thống đang dùng fallback "
+                        "B1RuleAnalyzer."
+                    ),
+                }
+            )
+
+        return {
+            "month_key": eff_month,
+            "runtime": {
+                "environment": os.getenv("ECOMREVIEW_ENV", "development").strip() or "development",
+                "is_production": is_prod,
+                "allow_self_signup": allow_self_signup,
+                "auth_type": principal.auth_type,
+                "database_backend": db.backend,
+                "queue_backend": queue_backend,
+                "security_warnings": security_warnings,
+            },
+            "ai_engine": ai_engine,
+            "engine_quotas": engine_quotas,
+            "limits": {
+                **limits,
+                "database_backend": db.backend,
+                "queue_backend": queue_backend,
+            },
+            "summary": {
+                "users": snapshot["users_summary"],
+                "shops": snapshot["shops_summary"],
+                "jobs": snapshot["jobs_summary"],
+                "total_reviews": snapshot["total_reviews"],
+                "monthly_usage": snapshot["monthly_usage_totals"],
+                "dlq_count": len(dlq_entries),
+            },
+            "tenants": snapshot["tenants"],
+        }
+
+    @app.get(
+        "/api/v1/admin/jobs",
+        tags=["System"],
+    )
+    def get_admin_jobs(
+        status: str | None = Query(default=None),
+        scenario_tag: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+        principal: AuthPrincipal = Depends(require_roles("admin")),
+    ) -> dict[str, Any]:
+        """List recent background jobs across all tenants with optional status/shop filter."""
+        jobs = _get_db().list_recent_jobs(
+            limit=limit, status_filter=status, scenario_tag=scenario_tag
+        )
+        return {"count": len(jobs), "jobs": jobs}
+
+    @app.post(
+        "/api/v1/admin/jobs/{job_id}/dismiss",
+        tags=["System"],
+    )
+    def dismiss_admin_job(
+        job_id: int,
+        payload: DismissJobRequest,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_roles("admin")),
+    ) -> dict[str, Any]:
+        """Mark a failed background job as dismissed after admin inspection."""
+        updated = _get_db().dismiss_failed_job(
+            job_id=job_id, actor=principal.email, note=payload.note
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        _record_audit(
+            request,
+            actor=principal.email,
+            actor_role=principal.role,
+            action="admin.job_dismiss",
+            scenario_tag=updated.get("scenario_tag"),
+            target_type="system_job",
+            target_id=str(job_id),
+            details={"note": payload.note} if payload.note else {},
+        )
+        return updated
+
     @app.get(
         "/api/v1/admin/jobs/dlq",
         tags=["System"],
@@ -2337,7 +3240,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def get_overview_stats(
         scenario_tag: str = Query(default="real_shop"),
         min_n: int = Query(default=3),
-        principal: AuthPrincipal = Depends(get_current_principal),
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> dict[str, Any]:
         """5. Return executive KPIs, Wilson 95% CI aspect stats, and platform comparison."""
         assert_shop_access(principal, scenario_tag)
@@ -2347,24 +3250,50 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 """
                 SELECT
                     COUNT(*) AS total_reviews,
+                    COUNT(rating) AS rated_reviews,
                     AVG(rating) AS avg_rating,
                     SUM(CASE WHEN overall_sentiment = 'positive' THEN 1 ELSE 0 END) AS pos_reviews,
                     SUM(CASE WHEN overall_sentiment = 'negative' THEN 1 ELSE 0 END) AS neg_reviews,
-                    SUM(CASE WHEN platform = 'shopee' THEN 1 ELSE 0 END) AS shopee_reviews,
-                    SUM(CASE WHEN platform = 'tiktok' THEN 1 ELSE 0 END) AS tiktok_reviews,
                     SUM(CASE WHEN rating >= 4 THEN 1 ELSE 0 END) AS high_rating_total
                 FROM reviews
                 WHERE scenario_tag = ?
                 """,
                 (scenario_tag,),
             ).fetchone()
+            plat_rows = conn.execute(
+                """
+                SELECT LOWER(COALESCE(NULLIF(platform, ''), 'other')) AS plat, COUNT(*) AS cnt
+                FROM reviews
+                WHERE scenario_tag = ?
+                GROUP BY LOWER(COALESCE(NULLIF(platform, ''), 'other'))
+                ORDER BY cnt DESC, plat ASC
+                """,
+                (scenario_tag,),
+            ).fetchall()
 
         total_revs = int(total_row["total_reviews"] or 0)
+        rated_revs = int(total_row["rated_reviews"] or 0)
+        unrated_revs = max(0, total_revs - rated_revs)
         pos_revs = int(total_row["pos_reviews"] or 0)
         neg_revs = int(total_row["neg_reviews"] or 0)
-        avg_rating = round(float(total_row["avg_rating"] or 0.0), 2)
+        avg_rating: float | None = (
+            round(float(total_row["avg_rating"]), 2)
+            if rated_revs > 0 and total_row["avg_rating"] is not None
+            else None
+        )
         neg_rate = round((neg_revs / total_revs) * 100.0, 1) if total_revs else 0.0
         neg_ci_low, neg_ci_high = wilson_ci_pct(neg_revs, total_revs)
+
+        shop_rec = db.get_pilot_shop(scenario_tag, include_secret=False)
+        eff_shop_type = normalize_shop_type(shop_rec.get("shop_type")) if shop_rec else None
+        platform_counts: dict[str, int] = {eff_shop_type: 0} if eff_shop_type else {}
+        active_channels: list[str] = []
+        for pr in plat_rows:
+            p_code = normalize_channel(str(pr["plat"]), default="other")
+            cnt_p = int(pr["cnt"] or 0)
+            platform_counts[p_code] = platform_counts.get(p_code, 0) + cnt_p
+            if cnt_p > 0 and p_code not in active_channels:
+                active_channels.append(p_code)
 
         aspect_stats = get_aspect_sentiment_stats(scenario_tag=scenario_tag, min_n=min_n, db=db)
         platform_comparison = get_platform_comparison(scenario_tag=scenario_tag, min_n=min_n, db=db)
@@ -2389,16 +3318,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
         return {
             "scenario_tag": scenario_tag,
+            "shop_type": eff_shop_type or "shopee",
             "total_reviews": total_revs,
+            "rated_reviews": rated_revs,
+            "unrated_reviews": unrated_revs,
             "avg_rating": avg_rating,
             "positive_reviews": pos_revs,
             "negative_reviews": neg_revs,
             "negative_rate_pct": neg_rate,
             "negative_ci_95": [neg_ci_low, neg_ci_high],
-            "platform_counts": {
-                "shopee": int(total_row["shopee_reviews"] or 0),
-                "tiktok": int(total_row["tiktok_reviews"] or 0),
-            },
+            "platform_counts": platform_counts,
+            "active_channels": active_channels,
             "aspect_stats": aspect_stats,
             "platform_gaps": platform_gaps,
             "platform_comparison": platform_comparison,
@@ -2415,7 +3345,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         platform: str | None = Query(default=None),
         min_n: int = Query(default=2, ge=1, le=1000),
         limit: int = Query(default=20, ge=1, le=100),
-        principal: AuthPrincipal = Depends(get_current_principal),
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> dict[str, Any]:
         """Return deterministic complaint statistics & Wilson 95% CI grouped by SKU/variation."""
         assert_shop_access(principal, scenario_tag)
@@ -2433,7 +3363,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         tags=["Agency Executive"],
     )
     def get_executive_summary(
-        principal: AuthPrincipal = Depends(get_current_principal),
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> dict[str, Any]:
         """Return cross-shop agency command summary strictly scoped to allowed_shops."""
         db = _get_db()
@@ -2458,13 +3388,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
             db=db,
         )
 
-    @app.get("/api/v1/billing/usage", tags=["Billing & Quota"])
-    def get_billing_usage(
+    @app.get("/api/v1/system/capacity", tags=["System"])
+    def get_system_capacity(
         scenario_tag: str | None = Query(default=None),
         month_key: str | None = Query(default=None),
         principal: AuthPrincipal = Depends(get_current_principal),
     ) -> dict[str, Any]:
-        """Return SaaS subscription limits and monthly review/reply usage metering."""
+        """Return AI model capacity, system technical limits, and workspace usage stats."""
         db = _get_db()
         eff_month = (month_key or current_month_key()).strip()[:7]
         if scenario_tag:
@@ -2476,7 +3406,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
         else:
             target_slugs = list(principal.allowed_shops)
 
-        sub = resolve_subscription(db, [*target_slugs, principal.email])
         usage = db.get_monthly_usage(target_slugs, eff_month)
         shops_used = len(
             db.list_pilot_shops(
@@ -2500,80 +3429,40 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 ]
             )
 
-        llm_used = int(usage.get("llm_reviews_used") or 0)
-        llm_limit = int(sub.get("monthly_llm_review_limit") or 2000)
-        llm_pct = round((llm_used / llm_limit) * 100.0, 1) if llm_limit > 0 else 100.0
+        workspace_reviews_total = 0
+        clean_slugs = sorted({str(s).strip() for s in target_slugs if str(s).strip()})
+        if clean_slugs:
+            ph = ", ".join("?" for _ in clean_slugs)
+            with db.get_connection(read_only=True) as conn:
+                row = conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM reviews WHERE scenario_tag IN ({ph})",
+                    tuple(clean_slugs),
+                ).fetchone()
+                workspace_reviews_total = int(row["cnt"] or 0) if row else 0
+
+        redis_url = os.getenv("REDIS_URL", "").strip()
+        queue_backend = "redis_rq" if redis_url else "in_memory"
+        limits = {
+            **get_workspace_capacity_limits(),
+            "database_backend": db.backend,
+            "queue_backend": queue_backend,
+        }
         return {
             "month_key": eff_month,
             "scoped_shops": target_slugs,
-            "subscription": sub,
+            "ai_engine": get_ai_engine_capacity(),
+            "ai_engines": build_engine_status(
+                usage, system_scope=bool(principal.is_admin and not scenario_tag)
+            ),
+            "quota_scope": "system" if principal.is_admin and not scenario_tag else "workspace",
+            "limits": limits,
             "usage": {
                 **usage,
-                "llm_usage_pct": llm_pct,
                 "shops_used": shops_used,
                 "users_used": users_used,
-                "is_near_limit": llm_pct >= 80.0 and llm_used < llm_limit,
-                "is_over_limit": llm_used >= llm_limit,
+                "workspace_reviews_total": workspace_reviews_total,
             },
-            "plans": list(PLAN_CATALOG.values()),
         }
-
-    @app.patch("/api/v1/admin/subscriptions/{tenant_key}", tags=["Billing & Quota"])
-    def admin_update_subscription(
-        tenant_key: str,
-        payload: AdminUpdateSubscriptionRequest,
-        request: Request,
-        principal: AuthPrincipal = Depends(require_roles("admin")),
-    ) -> dict[str, Any]:
-        """Admin manual plan/quota upgrade endpoint for B2B contracts."""
-        plan_code = payload.plan_code.strip().lower()
-        if plan_code not in PLAN_CATALOG:
-            raise HTTPException(
-                status_code=400, detail=f"plan_code must be one of {sorted(PLAN_CATALOG.keys())}"
-            )
-        sub_status = payload.status.strip().upper()
-        if sub_status not in {"TRIAL", "ACTIVE", "SUSPENDED"}:
-            raise HTTPException(
-                status_code=400, detail="status must be TRIAL, ACTIVE, or SUSPENDED"
-            )
-        policy = payload.overage_policy.strip().lower()
-        if policy not in {"fallback_b1", "block"}:
-            raise HTTPException(
-                status_code=400, detail="overage_policy must be 'fallback_b1' or 'block'"
-            )
-
-        plan_def = PLAN_CATALOG[plan_code]
-        db = _get_db()
-        updated = db.upsert_tenant_subscription(
-            tenant_key=tenant_key,
-            plan_code=plan_code,
-            status=sub_status,
-            monthly_llm_review_limit=(
-                payload.monthly_llm_review_limit
-                if payload.monthly_llm_review_limit is not None
-                else plan_def["monthly_llm_review_limit"]
-            ),
-            max_shops=(
-                payload.max_shops if payload.max_shops is not None else plan_def["max_shops"]
-            ),
-            max_users=(
-                payload.max_users if payload.max_users is not None else plan_def["max_users"]
-            ),
-            overage_policy=policy,
-            notes=payload.notes,
-            updated_by=principal.email,
-        )
-        _record_audit(
-            request,
-            actor=principal.email,
-            actor_role=principal.role,
-            action="billing.subscription_update",
-            scenario_tag=tenant_key,
-            target_type="tenant_subscription",
-            target_id=tenant_key,
-            details={"plan_code": plan_code, "status": sub_status},
-        )
-        return updated
 
     # 6. Insights Listing
     @app.get(
@@ -2657,7 +3546,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         is_marketing: bool | None = Query(default=None),
         status: str | None = Query(default=None),
         include_archived: bool = Query(default=False),
-        principal: AuthPrincipal = Depends(get_current_principal),
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> dict[str, Any]:
         """8. Retrieve persisted ActionProposals and their HybridCritic traces."""
         assert_shop_access(principal, scenario_tag)
@@ -2787,7 +3676,27 @@ def create_app(db_path: str | None = None) -> FastAPI:
         platform: str | None = Query(default=None),
         aspect: str | None = Query(default=None),
         polarity: str | None = Query(default=None),
+        rating: int | None = Query(default=None, ge=1, le=5),
+        max_rating: int | None = Query(default=None, ge=1, le=5),
+        unrated_only: bool = Query(default=False),
+        reply_status: str | None = Query(
+            default=None,
+            description="NONE, DRAFT, PENDING_APPROVAL, APPROVED, SENT, PUSH_FAILED",
+        ),
+        sla_overdue_only: bool = Query(default=False),
         anomaly_only: bool = Query(default=False),
+        intent_type: str | None = Query(default=None, description="review, lead, complaint, spam"),
+        branch_name: str | None = Query(default=None),
+        q: str | None = Query(default=None, description="Full-text search on ID, text, variation"),
+        queue: str | None = Query(
+            default=None,
+            description=(
+                "assigned_to_me, urgent, unreplied, pending_approval, "
+                "needs_revision, unassigned, done"
+            ),
+        ),
+        sort: str | None = Query(default=None, description="priority, newest, or id"),
+        assigned_to_me: bool = Query(default=False),
         review_ids: str | None = Query(
             default=None, description="Comma-separated review IDs for evidence drill-down"
         ),
@@ -2795,10 +3704,129 @@ def create_app(db_path: str | None = None) -> FastAPI:
         offset: int = Query(default=0, ge=0),
         principal: AuthPrincipal = Depends(get_current_principal),
     ) -> dict[str, Any]:
-        """10. Query customer reviews and their extracted ABSA opinions with pagination."""
+        """10. Query customer reviews, CSKH work queue filters, and queue summary."""
         assert_shop_access(principal, scenario_tag)
+        norm_reply_filter = (
+            reply_status.strip().upper() if reply_status and reply_status.strip() else None
+        )
+        norm_q = q.strip().lower() if q and q.strip() else None
+        norm_queue = queue.strip().lower() if queue and queue.strip() else None
+        norm_sort = sort.strip().lower() if sort and sort.strip() else None
+        norm_intent_filter = (
+            intent_type.strip().lower() if intent_type and intent_type.strip() else None
+        )
+        norm_branch_filter = branch_name.strip() if branch_name and branch_name.strip() else None
+        needs_post_filter = bool(
+            norm_reply_filter
+            or sla_overdue_only
+            or norm_q
+            or norm_queue
+            or norm_intent_filter
+            or norm_branch_filter
+            or assigned_to_me
+            or norm_sort in {"priority", "newest"}
+        )
+
         db = _get_db()
+        assignments_map = db.list_review_assignments_map(scenario_tag)
         with db.get_connection(read_only=True) as conn:
+            # Compute deterministic CSKH queue summary for the whole shop
+            all_rev_rows = conn.execute(
+                "SELECT review_id, rating, overall_sentiment, created_at, anomaly_flags "
+                "FROM reviews WHERE scenario_tag = ?",
+                (scenario_tag,),
+            ).fetchall()
+            all_rep_rows = conn.execute(
+                "SELECT review_id, status, external_sync_status "
+                "FROM review_replies WHERE scenario_tag = ? ORDER BY id ASC",
+                (scenario_tag,),
+            ).fetchall()
+            latest_rep_summary: dict[str, tuple[str, str]] = {}
+            for rr in all_rep_rows:
+                latest_rep_summary[str(rr["review_id"])] = (
+                    str(rr["status"] or "DRAFT").upper(),
+                    str(rr["external_sync_status"] or "LOCAL_ONLY").upper(),
+                )
+
+            unreplied_cnt = 0
+            pending_app_cnt = 0
+            sent_cnt = 0
+            push_failed_cnt = 0
+            sla_overdue_cnt = 0
+            assigned_to_me_cnt = 0
+            unassigned_cnt = 0
+            needs_revision_cnt = 0
+            urgent_cnt = 0
+            for ar in all_rev_rows:
+                rid_s = str(ar["review_id"])
+                r_val: int | None = int(ar["rating"]) if ar["rating"] is not None else None
+                ov_s = str(ar["overall_sentiment"] or "")
+                c_at = str(ar["created_at"]) if ar["created_at"] else None
+                raw_af_s = ar["anomaly_flags"] if "anomaly_flags" in ar.keys() else "[]"
+                try:
+                    af_s = (
+                        json.loads(raw_af_s or "[]")
+                        if isinstance(raw_af_s, str)
+                        else list(raw_af_s)
+                    )
+                except Exception:
+                    af_s = []
+                st_s, sync_s = latest_rep_summary.get(rid_s, ("NONE", "LOCAL_ONLY"))
+                assign_s = assignments_map.get(rid_s)
+                if st_s in {"NONE", "DRAFT"}:
+                    unreplied_cnt += 1
+                elif st_s == "PENDING_APPROVAL":
+                    pending_app_cnt += 1
+                elif st_s == "SENT":
+                    sent_cnt += 1
+                if sync_s == "FAILED":
+                    push_failed_cnt += 1
+                is_sla = _is_sla_overdue(r_val, st_s, c_at, ov_s)
+                if is_sla:
+                    sla_overdue_cnt += 1
+                if (
+                    assign_s
+                    and principal.user_id is not None
+                    and assign_s.get("assigned_to_user_id") == principal.user_id
+                    and assign_s.get("status") != "DONE"
+                ):
+                    assigned_to_me_cnt += 1
+                if (
+                    not assign_s
+                    or assign_s.get("assigned_to_user_id") is None
+                    or assign_s.get("assignee_unavailable")
+                ) and st_s != "SENT":
+                    unassigned_cnt += 1
+                if assign_s and assign_s.get("status") == "NEEDS_REVISION":
+                    needs_revision_cnt += 1
+                if st_s != "SENT" and (
+                    is_sla
+                    or (r_val is not None and r_val <= 2)
+                    or (r_val is None and ov_s.lower() == "negative")
+                    or "HIDDEN_COMPLAINT" in af_s
+                    or (
+                        assign_s
+                        and assign_s.get("priority") == "URGENT"
+                        and assign_s.get("status") != "DONE"
+                    )
+                ):
+                    urgent_cnt += 1
+
+            queue_summary = {
+                "total_reviews": len(all_rev_rows),
+                "unreplied_count": unreplied_cnt,
+                "pending_approval_count": pending_app_cnt,
+                "sent_count": sent_cnt,
+                "push_failed_count": push_failed_cnt,
+                "sla_overdue_count": sla_overdue_cnt,
+                "assigned_to_me_count": assigned_to_me_cnt,
+                "unassigned_count": unassigned_cnt,
+                "needs_revision_count": needs_revision_cnt,
+                "urgent_count": urgent_cnt,
+            }
+
+            limit_clause = "" if needs_post_filter else " LIMIT ? OFFSET ?"
+
             if review_ids:
                 id_list = list(
                     dict.fromkeys(i.strip() for i in review_ids.split(",") if i.strip())
@@ -2810,6 +3838,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     if platform:
                         where_sql += " AND r.platform = ?"
                         p_where.append(platform)
+                    if rating is not None:
+                        where_sql += " AND r.rating = ?"
+                        p_where.append(int(rating))
+                    if max_rating is not None:
+                        where_sql += " AND r.rating <= ?"
+                        p_where.append(int(max_rating))
                     if anomaly_only:
                         where_sql += " AND COALESCE(r.anomaly_flags, '[]') NOT IN ('', '[]')"
                     if aspect:
@@ -2837,10 +3871,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         tuple(p_where),
                     ).fetchone()
                     total_count = int(cnt_row["cnt"] or 0) if cnt_row else 0
+                    q_params = tuple(p_where) if needs_post_filter else (*p_where, limit, offset)
                     rows = conn.execute(
                         f"SELECT r.* FROM reviews r{where_sql} "
-                        "ORDER BY r.review_id ASC LIMIT ? OFFSET ?",
-                        (*p_where, limit, offset),
+                        f"ORDER BY r.review_id ASC{limit_clause}",
+                        q_params,
                     ).fetchall()
                 else:
                     rows = []
@@ -2854,6 +3889,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 if platform:
                     where_sql += " AND r.platform = ?"
                     p_where.append(platform)
+                if rating is not None:
+                    where_sql += " AND r.rating = ?"
+                    p_where.append(int(rating))
+                if max_rating is not None:
+                    where_sql += (
+                        " AND (r.rating <= ? OR (r.rating IS NULL AND "
+                        "LOWER(COALESCE(r.overall_sentiment, '')) = 'negative'))"
+                    )
+                    p_where.append(int(max_rating))
+                if unrated_only:
+                    where_sql += " AND r.rating IS NULL"
                 if anomaly_only:
                     where_sql += " AND COALESCE(r.anomaly_flags, '[]') NOT IN ('', '[]')"
                 cnt_row = conn.execute(
@@ -2865,13 +3911,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     tuple(p_where),
                 ).fetchone()
                 total_count = int(cnt_row["cnt"] or 0) if cnt_row else 0
+                q_params = tuple(p_where) if needs_post_filter else (*p_where, limit, offset)
                 rows = conn.execute(
                     f"SELECT DISTINCT r.* "
                     f"FROM reviews r "
                     f"JOIN opinions o ON r.review_id = o.review_id "
                     f"AND r.scenario_tag = o.scenario_tag"
-                    f"{where_sql} ORDER BY r.review_id ASC LIMIT ? OFFSET ?",
-                    (*p_where, limit, offset),
+                    f"{where_sql} ORDER BY r.review_id ASC{limit_clause}",
+                    q_params,
                 ).fetchall()
             else:
                 where_sql = " WHERE scenario_tag = ?"
@@ -2882,6 +3929,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 if polarity:
                     where_sql += " AND overall_sentiment = ?"
                     p_where.append(polarity)
+                if rating is not None:
+                    where_sql += " AND rating = ?"
+                    p_where.append(int(rating))
+                if max_rating is not None:
+                    where_sql += (
+                        " AND (rating <= ? OR "
+                        "(rating IS NULL AND LOWER(COALESCE(overall_sentiment, '')) = 'negative'))"
+                    )
+                    p_where.append(int(max_rating))
+                if unrated_only:
+                    where_sql += " AND rating IS NULL"
                 if anomaly_only:
                     where_sql += " AND COALESCE(anomaly_flags, '[]') NOT IN ('', '[]')"
                 cnt_row = conn.execute(
@@ -2889,10 +3947,177 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     tuple(p_where),
                 ).fetchone()
                 total_count = int(cnt_row["cnt"] or 0) if cnt_row else 0
+                q_params = tuple(p_where) if needs_post_filter else (*p_where, limit, offset)
                 rows = conn.execute(
-                    f"SELECT * FROM reviews{where_sql} ORDER BY review_id ASC LIMIT ? OFFSET ?",
-                    (*p_where, limit, offset),
+                    f"SELECT * FROM reviews{where_sql} ORDER BY review_id ASC{limit_clause}",
+                    q_params,
                 ).fetchall()
+
+            if needs_post_filter:
+                filtered_rows = []
+                for r in rows:
+                    rid_s = str(r["review_id"])
+                    r_val: int | None = int(r["rating"]) if r["rating"] is not None else None
+                    ov_r = str(r["overall_sentiment"] or "")
+                    c_at = str(r["created_at"]) if r["created_at"] else None
+                    st_s, sync_s = latest_rep_summary.get(rid_s, ("NONE", "LOCAL_ONLY"))
+                    assign_r = assignments_map.get(rid_s)
+                    raw_af_r = r["anomaly_flags"] if "anomaly_flags" in r.keys() else "[]"
+                    try:
+                        af_r = (
+                            json.loads(raw_af_r or "[]")
+                            if isinstance(raw_af_r, str)
+                            else list(raw_af_r)
+                        )
+                    except Exception:
+                        af_r = []
+                    if norm_q:
+                        haystack = " ".join(
+                            [
+                                rid_s,
+                                str(r["text_raw"] or ""),
+                                str(r["variation"] or "") if "variation" in r.keys() else "",
+                                str(r["product"] or ""),
+                                str(r["branch_name"] or "") if "branch_name" in r.keys() else "",
+                                str(assign_r.get("assigned_to_name", "")) if assign_r else "",
+                            ]
+                        ).lower()
+                        if norm_q not in haystack:
+                            continue
+                    if norm_intent_filter:
+                        row_intent = (
+                            str(r["intent_type"] or "review").lower()
+                            if "intent_type" in r.keys()
+                            else "review"
+                        )
+                        if row_intent != norm_intent_filter:
+                            continue
+                    if norm_branch_filter:
+                        row_branch = (
+                            str(r["branch_name"] or "").strip() if "branch_name" in r.keys() else ""
+                        )
+                        if row_branch != norm_branch_filter:
+                            continue
+                    if norm_reply_filter:
+                        if norm_reply_filter == "PUSH_FAILED":
+                            if sync_s != "FAILED":
+                                continue
+                        elif st_s != norm_reply_filter:
+                            continue
+                    if sla_overdue_only and not _is_sla_overdue(r_val, st_s, c_at, ov_r):
+                        continue
+                    is_mine = bool(
+                        assign_r
+                        and principal.user_id is not None
+                        and assign_r.get("assigned_to_user_id") == principal.user_id
+                        and assign_r.get("status") != "DONE"
+                    )
+                    if assigned_to_me and not is_mine:
+                        continue
+                    if norm_queue:
+                        if norm_queue == "assigned_to_me" and not is_mine:
+                            continue
+                        elif norm_queue == "urgent":
+                            is_urg = st_s != "SENT" and (
+                                _is_sla_overdue(r_val, st_s, c_at, ov_r)
+                                or (r_val is not None and r_val <= 2)
+                                or (r_val is None and ov_r.lower() == "negative")
+                                or "HIDDEN_COMPLAINT" in af_r
+                                or (
+                                    assign_r
+                                    and assign_r.get("priority") == "URGENT"
+                                    and assign_r.get("status") != "DONE"
+                                )
+                            )
+                            if not is_urg:
+                                continue
+                        elif norm_queue == "unreplied" and st_s not in {"NONE", "DRAFT"}:
+                            continue
+                        elif norm_queue == "pending_approval" and not (
+                            st_s == "PENDING_APPROVAL"
+                            or (assign_r and assign_r.get("status") == "PENDING_APPROVAL")
+                        ):
+                            continue
+                        elif norm_queue == "needs_revision" and not (
+                            assign_r and assign_r.get("status") == "NEEDS_REVISION"
+                        ):
+                            continue
+                        elif norm_queue == "unassigned" and not (
+                            (
+                                not assign_r
+                                or assign_r.get("assigned_to_user_id") is None
+                                or assign_r.get("assignee_unavailable")
+                            )
+                            and st_s != "SENT"
+                        ):
+                            continue
+                        elif norm_queue == "done" and not (
+                            st_s == "SENT" or (assign_r and assign_r.get("status") == "DONE")
+                        ):
+                            continue
+                    filtered_rows.append(r)
+
+                if norm_sort == "priority":
+
+                    def _prio_key(row_item: Any) -> tuple[Any, ...]:
+                        rid_k = str(row_item["review_id"])
+                        rv_k: int | None = (
+                            int(row_item["rating"]) if row_item["rating"] is not None else None
+                        )
+                        ov_k = str(row_item["overall_sentiment"] or "")
+                        ca_k = str(row_item["created_at"] or "")
+                        st_k, sync_k = latest_rep_summary.get(rid_k, ("NONE", "LOCAL_ONLY"))
+                        as_k = assignments_map.get(rid_k)
+                        raw_af_k = (
+                            row_item["anomaly_flags"]
+                            if "anomaly_flags" in row_item.keys()
+                            else "[]"
+                        )
+                        try:
+                            af_k = (
+                                json.loads(raw_af_k or "[]")
+                                if isinstance(raw_af_k, str)
+                                else list(raw_af_k)
+                            )
+                        except Exception:
+                            af_k = []
+                        mine_k = bool(
+                            as_k
+                            and principal.user_id is not None
+                            and as_k.get("assigned_to_user_id") == principal.user_id
+                            and as_k.get("status") != "DONE"
+                        )
+                        rev_k = bool(mine_k and as_k.get("status") == "NEEDS_REVISION")
+                        urg_mine_k = bool(mine_k and as_k.get("priority") == "URGENT")
+                        sla_k = _is_sla_overdue(rv_k, st_k, ca_k or None, ov_k)
+                        low_k = (
+                            (rv_k is not None and rv_k <= 2)
+                            or (rv_k is None and ov_k.lower() == "negative")
+                        ) and st_k != "SENT"
+                        hid_k = "HIDDEN_COMPLAINT" in af_k and st_k != "SENT"
+                        open_k = st_k != "SENT"
+                        fail_k = sync_k == "FAILED"
+                        return (
+                            0 if rev_k else 1,
+                            0 if urg_mine_k else 1,
+                            0 if mine_k else 1,
+                            0 if fail_k else 1,
+                            0 if sla_k else 1,
+                            0 if low_k else 1,
+                            0 if hid_k else 1,
+                            0 if open_k else 1,
+                            rid_k,
+                        )
+
+                    filtered_rows.sort(key=_prio_key)
+                elif norm_sort == "newest":
+                    filtered_rows.sort(
+                        key=lambda x: (str(x["created_at"] or ""), str(x["review_id"])),
+                        reverse=True,
+                    )
+
+                total_count = len(filtered_rows)
+                rows = filtered_rows[offset : offset + limit]
 
             # Batch fetch opinions and latest reply status to eliminate N+1 queries
             matched_rids = [str(r["review_id"]) for r in rows]
@@ -2953,7 +4178,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
             for r in rows:
                 rid = str(r["review_id"])
                 rep_st = reply_status_map.get(rid, "NONE")
-                rating_val = int(r["rating"] or 5)
+                rating_val: int | None = int(r["rating"]) if r["rating"] is not None else None
+                ov_val = str(r["overall_sentiment"] or "neutral")
                 created_val = str(r["created_at"]) if r["created_at"] else None
                 raw_af = r["anomaly_flags"] if "anomaly_flags" in r.keys() else "[]"
                 try:
@@ -2972,10 +4198,35 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         "rating": rating_val,
                         "text_raw": str(r["text_raw"]),
                         "created_at": created_val,
-                        "overall_sentiment": str(r["overall_sentiment"] or "neutral"),
+                        "overall_sentiment": ov_val,
+                        "source": str(r["source"] or "upload")
+                        if "source" in r.keys()
+                        else "upload",
+                        "intent_type": (
+                            str(r["intent_type"] or "review")
+                            if "intent_type" in r.keys()
+                            else "review"
+                        ),
+                        "source_post_id": (
+                            str(r["source_post_id"])
+                            if "source_post_id" in r.keys() and r["source_post_id"]
+                            else None
+                        ),
+                        "branch_name": (
+                            str(r["branch_name"])
+                            if "branch_name" in r.keys() and r["branch_name"]
+                            else None
+                        ),
+                        "customer_contact": (
+                            str(r["customer_contact"])
+                            if "customer_contact" in r.keys() and r["customer_contact"]
+                            else None
+                        ),
+                        "is_hidden": bool(r["is_hidden"]) if "is_hidden" in r.keys() else False,
                         "reply_status": rep_st,
-                        "sla_overdue": _is_sla_overdue(rating_val, rep_st, created_val),
+                        "sla_overdue": _is_sla_overdue(rating_val, rep_st, created_val, ov_val),
                         "latest_reply": latest_reply_map.get(rid),
+                        "assignment": assignments_map.get(rid),
                         "opinions": opinions_map.get(rid, []),
                     }
                 )
@@ -2984,6 +4235,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "scenario_tag": scenario_tag,
             "count": len(reviews_out),
             "total_count": total_count,
+            "queue_summary": queue_summary,
             "reviews": reviews_out,
         }
 
@@ -3047,7 +4299,194 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "alerts": alerts,
         }
 
-    # 13. Customer Reply Assistant
+    # 13. Customer Reply Assistant & Owner->CSKH Delegation
+    @app.post(
+        "/api/v1/reviews/{review_id}/assign",
+        tags=["Customer Care"],
+    )
+    def assign_review_to_cskh(
+        review_id: str,
+        payload: ReviewAssignRequest,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
+    ) -> dict[str, Any]:
+        """Assign or reassign a customer review to an eligible CSKH user with Owner notes."""
+        assert_shop_access(principal, payload.scenario_tag)
+        db = _get_db()
+        with db.get_connection(read_only=True) as conn:
+            rev = conn.execute(
+                "SELECT review_id, rating, text_raw FROM reviews "
+                "WHERE review_id = ? AND scenario_tag = ?",
+                (review_id, payload.scenario_tag),
+            ).fetchone()
+        if not rev:
+            raise HTTPException(status_code=404, detail=f"Review {review_id} not found")
+
+        target_user = db.get_user_by_id(payload.assigned_to_user_id)
+        if not target_user or not target_user.get("is_active"):
+            raise HTTPException(
+                status_code=400,
+                detail="Nhân viên CSKH được chọn không tồn tại hoặc đang bị tạm khóa.",
+            )
+        if str(target_user.get("role") or "").lower() != "cskh":
+            raise HTTPException(
+                status_code=400,
+                detail="Chỉ có thể giao việc cho tài khoản vai trò CSKH.",
+            )
+        target_shops = [str(s) for s in (target_user.get("allowed_shops") or [])]
+        if "*" not in target_shops and payload.scenario_tag not in target_shops:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Nhân viên {target_user['full_name']} chưa được phân quyền vào gian hàng này."
+                ),
+            )
+
+        assignment, prev = db.upsert_review_assignment(
+            review_id=review_id,
+            scenario_tag=payload.scenario_tag,
+            assigned_to_user_id=int(target_user["id"]),
+            assigned_to_email=str(target_user["email"]),
+            assigned_to_name=str(target_user["full_name"]),
+            assigned_by_email=principal.email,
+            owner_note=payload.owner_note,
+            priority=payload.priority,
+            require_owner_approval=payload.require_owner_approval,
+        )
+
+        is_urgent = assignment["priority"] == "URGENT"
+        prefix = "[KHẨN] " if is_urgent else ""
+        note_preview = assignment["owner_note"] or str(rev["text_raw"] or "")[:140]
+        db.create_notification(
+            recipient_user_id=int(target_user["id"]),
+            scenario_tag=payload.scenario_tag,
+            review_id=review_id,
+            event_type="REVIEW_ASSIGNED",
+            title=f"{prefix}Owner giao ca #{review_id} ({int(rev['rating'] or 5)}★)",
+            body=note_preview,
+        )
+        if (
+            prev
+            and prev.get("assigned_to_user_id") is not None
+            and int(prev["assigned_to_user_id"]) != int(target_user["id"])
+            and prev.get("status") != "DONE"
+        ):
+            try:
+                db.create_notification(
+                    recipient_user_id=int(prev["assigned_to_user_id"]),
+                    scenario_tag=payload.scenario_tag,
+                    review_id=review_id,
+                    event_type="REVIEW_REASSIGNED",
+                    title=f"Ca #{review_id} đã được chuyển cho {target_user['full_name']}",
+                    body="Chủ shop đã điều phối lại đánh giá này sang nhân sự khác.",
+                )
+            except Exception:
+                pass
+
+        _record_audit(
+            request,
+            actor=principal.email,
+            actor_role=principal.role,
+            action="review.assign",
+            scenario_tag=payload.scenario_tag,
+            target_type="review",
+            target_id=review_id,
+            details={
+                "assigned_to": target_user["email"],
+                "priority": assignment["priority"],
+                "require_owner_approval": assignment["require_owner_approval"],
+            },
+        )
+        return {"status": "assigned", "assignment": assignment}
+
+    @app.patch(
+        "/api/v1/reviews/{review_id}/case",
+        tags=["Customer Care"],
+    )
+    def update_review_case(
+        review_id: str,
+        payload: ReviewCaseUpdateRequest,
+        request: Request,
+        principal: AuthPrincipal = Depends(get_current_principal),
+    ) -> dict[str, Any]:
+        """Update CSKH internal note/outcome or Owner revision request (NEEDS_REVISION)."""
+        assert_shop_access(principal, payload.scenario_tag)
+        db = _get_db()
+        with db.get_connection(read_only=True) as conn:
+            rev = conn.execute(
+                "SELECT review_id FROM reviews WHERE review_id = ? AND scenario_tag = ?",
+                (review_id, payload.scenario_tag),
+            ).fetchone()
+        if not rev:
+            raise HTTPException(status_code=404, detail=f"Review {review_id} not found")
+
+        target_status = payload.status.strip().upper() if payload.status else None
+        if target_status == "NEEDS_REVISION":
+            if principal.role not in {"admin", "owner"}:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Chỉ Chủ shop (Owner) mới được yêu cầu trả lại ca để sửa.",
+                )
+            fb_text = (payload.owner_feedback or "").strip()
+            if not fb_text:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Vui lòng nhập góp ý để CSKH biết cần sửa gì.",
+                )
+            existing_assign = db.get_review_assignment(review_id, payload.scenario_tag)
+            updated_assign = db.update_review_assignment_case(
+                review_id=review_id,
+                scenario_tag=payload.scenario_tag,
+                status="NEEDS_REVISION",
+                owner_feedback=fb_text,
+            )
+            replies = db.list_review_replies(review_id=review_id, scenario_tag=payload.scenario_tag)
+            if replies and str(replies[0].get("status") or "").upper() == "PENDING_APPROVAL":
+                db.update_review_reply_status(int(replies[0]["id"]), status="DRAFT")
+
+            recipient_uid = existing_assign.get("assigned_to_user_id") if existing_assign else None
+            if recipient_uid is None and replies:
+                creator_email = str(replies[0].get("created_by") or "").strip().lower()
+                if creator_email:
+                    u_rec = db.get_user_by_email(creator_email, include_hash=False)
+                    if u_rec and u_rec.get("is_active"):
+                        recipient_uid = int(u_rec["id"])
+            if recipient_uid is not None:
+                db.create_notification(
+                    recipient_user_id=int(recipient_uid),
+                    scenario_tag=payload.scenario_tag,
+                    review_id=review_id,
+                    event_type="REPLY_RETURNED",
+                    title=f"Owner trả lại nháp ca #{review_id} để sửa",
+                    body=fb_text,
+                )
+            _record_audit(
+                request,
+                actor=principal.email,
+                actor_role=principal.role,
+                action="review.needs_revision",
+                scenario_tag=payload.scenario_tag,
+                target_type="review",
+                target_id=review_id,
+                details={"owner_feedback": fb_text},
+            )
+            return {"status": "updated", "assignment": updated_assign}
+
+        _assert_cskh_case_writable(db, review_id, payload.scenario_tag, principal)
+        if target_status is not None and target_status not in {"IN_PROGRESS", "DONE"}:
+            raise HTTPException(
+                status_code=400,
+                detail="status must be NEEDS_REVISION, IN_PROGRESS, or DONE",
+            )
+        updated_assign = db.update_review_assignment_case(
+            review_id=review_id,
+            scenario_tag=payload.scenario_tag,
+            status=target_status,
+            internal_note=payload.internal_note,
+            resolution_outcome=payload.resolution_outcome,
+        )
+        return {"status": "updated", "assignment": updated_assign}
+
     @app.post(
         "/api/v1/reviews/{review_id}/reply-draft",
         tags=["Customer Care"],
@@ -3056,6 +4495,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
         review_id: str,
         scenario_tag: str = Query(default="real_shop"),
         mode: str = Query(default="template", description="'template' or 'llm'"),
+        intent: str = Query(
+            default="general",
+            description="'general', 'apologize_exchange', 'guide_fix', or 'thank_you'",
+        ),
         principal: AuthPrincipal = Depends(get_current_principal),
         reviewer: str = Depends(get_current_reviewer),
     ) -> dict[str, Any]:
@@ -3068,11 +4511,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 detail="mode must be 'template' or 'llm'",
             )
         db = _get_db()
+        assignment = _assert_cskh_case_writable(db, review_id, scenario_tag, principal)
         res = generate_customer_reply(
             review_id=review_id,
             scenario_tag=scenario_tag,
             mode=norm_mode,
             db=db,
+            intent=intent,
         )
         if res.get("status") == "error":
             raise HTTPException(status_code=404, detail=res.get("message"))
@@ -3087,6 +4532,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
             status="DRAFT",
             created_by=reviewer,
         )
+        if assignment and assignment.get("status") == "OPEN":
+            db.update_review_assignment_case(review_id, scenario_tag, status="IN_PROGRESS")
         record_reply_usage(db, scenario_tag, count=1)
         res["reply_id"] = reply_id
         res["status"] = "DRAFT"
@@ -3124,8 +4571,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         principal: AuthPrincipal = Depends(get_current_principal),
         reviewer: str = Depends(get_current_reviewer),
     ) -> dict[str, Any]:
-        """18. Transition a customer reply draft status (DRAFT -> APPROVED -> SENT)."""
-        valid_statuses = {"DRAFT", "APPROVED", "SENT"}
+        """18. Transition customer reply status (DRAFT -> PENDING_APPROVAL/APPROVED -> SENT)."""
+        valid_statuses = {"DRAFT", "PENDING_APPROVAL", "APPROVED", "SENT"}
         target_status = payload.status.strip().upper()
         if target_status not in valid_statuses:
             raise HTTPException(
@@ -3137,13 +4584,39 @@ def create_app(db_path: str | None = None) -> FastAPI:
         db = _get_db()
         with db.get_connection(read_only=True) as conn:
             existing = conn.execute(
-                "SELECT review_id, scenario_tag, reply_text, guardrail_passed, violations "
+                "SELECT review_id, scenario_tag, status, reply_text, guardrail_passed, violations "
                 "FROM review_replies WHERE id = ?",
                 (reply_id,),
             ).fetchone()
             if not existing:
                 raise HTTPException(status_code=404, detail=f"Reply {reply_id} not found")
-            assert_shop_access(principal, str(existing["scenario_tag"]))
+            rev_id_str = str(existing["review_id"])
+            scen_str = str(existing["scenario_tag"])
+            assert_shop_access(principal, scen_str)
+            assignment = _assert_cskh_case_writable(db, rev_id_str, scen_str, principal)
+            if (
+                str(existing["status"] or "").upper() == "PENDING_APPROVAL"
+                and target_status in {"APPROVED", "SENT"}
+                and principal.role == "cskh"
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Phản hồi này đang chờ Chủ shop (Owner) phê duyệt trước khi gửi.",
+                )
+            if (
+                principal.role == "cskh"
+                and target_status in {"APPROVED", "SENT"}
+                and assignment
+                and assignment.get("require_owner_approval")
+                and str(existing["status"] or "").upper() != "APPROVED"
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        "Ca này được Chủ shop đánh dấu bắt buộc phải duyệt trước khi gửi. "
+                        "Vui lòng bấm 'Chuyển Owner duyệt'."
+                    ),
+                )
             neg_rows = conn.execute(
                 "SELECT DISTINCT aspect FROM opinions "
                 "WHERE review_id = ? AND scenario_tag = ? AND polarity = 'negative'",
@@ -3151,12 +4624,30 @@ def create_app(db_path: str | None = None) -> FastAPI:
             ).fetchall()
             neg_aspects = [str(r["aspect"]) for r in neg_rows]
 
+        shop_rec = db.get_pilot_shop(scen_str, include_secret=False)
+        eff_plat = (
+            normalize_shop_type(shop_rec["shop_type"])
+            if shop_rec and shop_rec.get("shop_type")
+            else None
+        )
+        with db.get_connection(read_only=True) as conn_plat:
+            r_plat_row = conn_plat.execute(
+                "SELECT platform FROM reviews WHERE review_id = ? AND scenario_tag = ?",
+                (existing["review_id"], existing["scenario_tag"]),
+            ).fetchone()
+        rev_plat = (
+            str(r_plat_row["platform"]).lower()
+            if r_plat_row and r_plat_row["platform"]
+            else (eff_plat or "shopee")
+        )
+
         guardrail_passed: bool | None = None
         violations: list[str] | None = None
         if payload.reply_text is not None and payload.reply_text.strip():
             report = check_reply_guardrails(
                 reply_text=payload.reply_text.strip(),
                 negative_aspects=neg_aspects,
+                platform=rev_plat,
             )
             guardrail_passed = report.passed
             violations = report.violations
@@ -3171,6 +4662,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             recheck = check_reply_guardrails(
                 reply_text=str(existing["reply_text"] or ""),
                 negative_aspects=neg_aspects,
+                platform=rev_plat,
             )
             if not stored_passed or not recheck.passed:
                 existing_viols = existing["violations"]
@@ -3195,18 +4687,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not updated:
             raise HTTPException(status_code=404, detail=f"Reply {reply_id} not found")
 
-        if target_status == "SENT" and payload.push_to_marketplace:
-            with db.get_connection(read_only=True) as conn:
-                rev_row = conn.execute(
-                    "SELECT platform FROM reviews WHERE review_id = ? AND scenario_tag = ?",
-                    (existing["review_id"], existing["scenario_tag"]),
-                ).fetchone()
-            rev_plat = str(rev_row["platform"]).lower() if rev_row else ""
+        if target_status == "SENT" and eff_plat == "website":
+            cb_res = _dispatch_website_reply_webhook(
+                db=db,
+                slug=scen_str,
+                review_id=rev_id_str,
+                reply_text=str(updated.get("reply_text") or ""),
+                reviewer=principal.email,
+                reply_id=reply_id,
+            )
+            if cb_res is not None:
+                refreshed = db.list_review_replies(rev_id_str, scen_str)
+                matched_rep = next((x for x in refreshed if int(x["id"]) == reply_id), None)
+                if matched_rep:
+                    updated = matched_rep
+                updated["website_delivery"] = cb_res
+        elif target_status == "SENT" and payload.push_to_marketplace:
             has_conn = bool(
-                rev_plat
-                and db.get_marketplace_connection(
-                    str(existing["scenario_tag"]), rev_plat, include_tokens=False
-                )
+                rev_plat and db.get_marketplace_connection(scen_str, rev_plat, include_tokens=False)
             )
             if has_conn and updated.get("external_sync_status") != "PUSHED":
                 queued_state = db.update_review_reply_external_sync(reply_id, "QUEUED", None)
@@ -3218,7 +4716,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     priority="critical",
                     reply_id=reply_id,
                     scenario_tag=str(existing["scenario_tag"]),
-                    db_path=resolved_db_path,
                 )
                 refreshed = db.list_review_replies(
                     str(existing["review_id"]), str(existing["scenario_tag"])
@@ -3227,7 +4724,47 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 if matched_rep:
                     updated = matched_rep
 
-        if target_status in {"APPROVED", "SENT"}:
+        if target_status == "PENDING_APPROVAL":
+            if assignment:
+                db.update_review_assignment_case(rev_id_str, scen_str, status="PENDING_APPROVAL")
+            _notify_shop_owners(
+                db=db,
+                scenario_tag=scen_str,
+                review_id=rev_id_str,
+                event_type="APPROVAL_REQUESTED",
+                title=f"{principal.full_name} gửi ca #{rev_id_str} chờ duyệt",
+                body=str(updated.get("reply_text") or "")[:160],
+            )
+        elif target_status == "SENT":
+            if assignment:
+                db.update_review_assignment_case(rev_id_str, scen_str, status="DONE")
+                if principal.role == "cskh":
+                    _notify_shop_owners(
+                        db=db,
+                        scenario_tag=scen_str,
+                        review_id=rev_id_str,
+                        event_type="ASSIGNMENT_COMPLETED",
+                        title=f"{principal.full_name} đã hoàn thành ca #{rev_id_str}",
+                        body=str(updated.get("reply_text") or "")[:160],
+                    )
+                elif (
+                    principal.role in {"owner", "admin"}
+                    and assignment.get("assigned_to_user_id") is not None
+                    and assignment.get("assigned_to_user_id") != principal.user_id
+                ):
+                    try:
+                        db.create_notification(
+                            recipient_user_id=int(assignment["assigned_to_user_id"]),
+                            scenario_tag=scen_str,
+                            review_id=rev_id_str,
+                            event_type="ASSIGNMENT_COMPLETED",
+                            title=f"Chủ shop đã duyệt & gửi phản hồi ca #{rev_id_str}",
+                            body="",
+                        )
+                    except Exception:
+                        pass
+
+        if target_status in {"PENDING_APPROVAL", "APPROVED", "SENT"}:
             _record_audit(
                 request,
                 actor=principal.email,
@@ -3292,7 +4829,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
             priority="critical",
             reply_id=reply_id,
             scenario_tag=slug,
-            db_path=resolved_db_path,
         )
         _record_audit(
             request,
@@ -3322,6 +4858,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
         results: list[dict[str, Any]] = []
         failed_ids: list[str] = []
         for rid in dict.fromkeys(r.strip() for r in payload.review_ids if r.strip()):
+            try:
+                _assert_cskh_case_writable(db, rid, payload.scenario_tag, principal)
+            except HTTPException:
+                failed_ids.append(rid)
+                continue
             res = generate_customer_reply(
                 review_id=rid,
                 scenario_tag=payload.scenario_tag,
@@ -3373,8 +4914,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         for rid_num in unique_ids:
             with db.get_connection(read_only=True) as conn:
                 existing = conn.execute(
-                    "SELECT rr.id, rr.review_id, rr.scenario_tag, rr.reply_text, "
-                    "rr.guardrail_passed, rr.external_sync_status, r.platform "
+                    "SELECT rr.id, rr.review_id, rr.scenario_tag, rr.status, rr.reply_text, "
+                    "rr.guardrail_passed, rr.external_sync_status, "
+                    "r.platform, r.rating, r.anomaly_flags "
                     "FROM review_replies rr "
                     "JOIN reviews r "
                     "ON r.review_id = rr.review_id AND r.scenario_tag = rr.scenario_tag "
@@ -3389,6 +4931,60 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail=f"Reply {rid_num} does not belong to shop '{payload.scenario_tag}'.",
                     )
+                if (
+                    str(existing["status"] or "").upper() == "PENDING_APPROVAL"
+                    and principal.role == "cskh"
+                ):
+                    rejected.append(
+                        {"reply_id": rid_num, "reason": "Đang chờ Chủ shop (Owner) phê duyệt"}
+                    )
+                    continue
+                assign_b = db.get_review_assignment(
+                    str(existing["review_id"]), payload.scenario_tag
+                )
+                if principal.role == "cskh" and assign_b:
+                    if (
+                        assign_b.get("assigned_to_user_id") is not None
+                        and assign_b.get("status") != "DONE"
+                        and principal.user_id is not None
+                        and int(assign_b["assigned_to_user_id"]) != int(principal.user_id)
+                    ):
+                        rejected.append(
+                            {
+                                "reply_id": rid_num,
+                                "reason": f"Đang giao cho {assign_b.get('assigned_to_name')}",
+                            }
+                        )
+                        continue
+                    if target_status == "SENT" and assign_b.get("require_owner_approval"):
+                        rejected.append(
+                            {
+                                "reply_id": rid_num,
+                                "reason": "Ca yêu cầu Chủ shop duyệt trước khi gửi",
+                            }
+                        )
+                        continue
+                if payload.safe_only:
+                    rev_rating = int(existing["rating"] or 5)
+                    raw_af_b = (
+                        existing["anomaly_flags"] if "anomaly_flags" in existing.keys() else "[]"
+                    )
+                    try:
+                        af_b = (
+                            json.loads(raw_af_b or "[]")
+                            if isinstance(raw_af_b, str)
+                            else list(raw_af_b)
+                        )
+                    except Exception:
+                        af_b = []
+                    if rev_rating <= 3 or "HIDDEN_COMPLAINT" in af_b:
+                        rejected.append(
+                            {
+                                "reply_id": rid_num,
+                                "reason": "Không gửi hàng loạt đánh giá ≤3★ hoặc chê ẩn",
+                            }
+                        )
+                        continue
                 neg_rows = conn.execute(
                     "SELECT DISTINCT aspect FROM opinions "
                     "WHERE review_id = ? AND scenario_tag = ? AND polarity = 'negative'",
@@ -3396,9 +4992,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 ).fetchall()
                 neg_aspects = [str(r["aspect"]) for r in neg_rows]
 
+            rev_plat = str(existing["platform"] or "").lower()
+            shop_rec_b = db.get_pilot_shop(payload.scenario_tag, include_secret=False)
+            eff_plat_b = (
+                normalize_shop_type(shop_rec_b["shop_type"])
+                if shop_rec_b and shop_rec_b.get("shop_type")
+                else rev_plat or "shopee"
+            )
             recheck = check_reply_guardrails(
                 reply_text=str(existing["reply_text"] or ""),
                 negative_aspects=neg_aspects,
+                platform=rev_plat or eff_plat_b,
             )
             if not bool(existing["guardrail_passed"]) or not recheck.passed:
                 rejected.append(
@@ -3414,8 +5018,21 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 rejected.append({"reply_id": rid_num, "reason": "update_failed"})
                 continue
 
-            if target_status == "SENT" and payload.push_to_marketplace:
-                rev_plat = str(existing["platform"] or "").lower()
+            if target_status == "SENT" and assign_b:
+                db.update_review_assignment_case(
+                    str(existing["review_id"]), payload.scenario_tag, status="DONE"
+                )
+
+            if target_status == "SENT" and eff_plat_b == "website":
+                _dispatch_website_reply_webhook(
+                    db=db,
+                    slug=payload.scenario_tag,
+                    review_id=str(existing["review_id"]),
+                    reply_text=str(upd.get("reply_text") or ""),
+                    reviewer=principal.email,
+                    reply_id=rid_num,
+                )
+            elif target_status == "SENT" and payload.push_to_marketplace:
                 has_conn = bool(
                     rev_plat
                     and db.get_marketplace_connection(
@@ -3431,7 +5048,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         priority="critical",
                         reply_id=rid_num,
                         scenario_tag=payload.scenario_tag,
-                        db_path=resolved_db_path,
                     )
             updated_items.append(upd)
 
@@ -3457,7 +5073,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         payload: AutoReply5StarRequest,
         request: Request,
         background_tasks: BackgroundTasks,
-        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner", "cskh")),
     ) -> dict[str, Any]:
         """Auto-reply clean 5-star reviews passing G1-G6 and optionally push to marketplace."""
         assert_shop_access(principal, payload.scenario_tag)
@@ -3493,7 +5109,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
                             priority="critical",
                             reply_id=rep_id,
                             scenario_tag=payload.scenario_tag,
-                            db_path=resolved_db_path,
                         )
                         queued_push += 1
 
@@ -3522,7 +5137,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         window_days: int = Query(default=30, ge=1, le=365),
         since: str | None = Query(default=None),
         min_n: int = Query(default=3, ge=1, le=1000),
-        principal: AuthPrincipal = Depends(get_current_principal),
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> dict[str, Any]:
         """14. Measure pre vs post intervention sentiment for aspects targeted by action."""
         db = _get_db()
@@ -3553,7 +5168,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         request: Request,
         scenario_tag: str = Query(default="real_shop"),
         format: str = Query(default="xlsx", description="'xlsx' or 'html'"),
-        principal: AuthPrincipal = Depends(get_current_principal),
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
     ) -> Response:
         """15. Export executive multi-tab Excel workbook (.xlsx) or printable HTML report."""
         assert_shop_access(principal, scenario_tag)
@@ -3596,6 +5211,117 @@ def create_app(db_path: str | None = None) -> FastAPI:
             status_code=400,
             detail=f"Unsupported format '{format}'. Choose from 'xlsx' or 'html'.",
         )
+
+    # 16. Multi-channel Registry & SME CSV Presets
+    @app.get("/api/v1/channels", tags=["Pilot Management"])
+    def get_supported_channels() -> dict[str, Any]:
+        """Return canonical supported customer feedback channels."""
+        return {"channels": list_channels()}
+
+    @app.get("/api/v1/reviews/import-presets", tags=["Ingestion"])
+    def get_csv_import_presets() -> dict[str, Any]:
+        """Return supported Vietnamese SME CSV/Excel import preset metadata."""
+        return {"presets": list_import_presets()}
+
+    @app.get("/api/v1/reviews/import-template", tags=["Ingestion"])
+    def download_csv_import_template(preset: str = Query(default="generic")) -> Response:
+        """Download a UTF-8 BOM CSV sample template for a chosen SME import preset."""
+        safe_preset = re.sub(r"[^a-zA-Z0-9_-]", "_", preset.strip().lower()) or "generic"
+        csv_bytes = build_import_template_csv(safe_preset)
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="ecomreview_template_{safe_preset}.csv"'
+                )
+            },
+        )
+
+    # 17. Marketing Asset Generator (Stage 3)
+    @app.get("/api/v1/actions/{action_id}/assets", tags=["Actions"])
+    def list_action_marketing_assets(
+        action_id: int,
+        scenario_tag: str = Query(default="real_shop"),
+        principal: AuthPrincipal = Depends(get_current_principal),
+    ) -> dict[str, Any]:
+        """List generated marketing assets for an action proposal."""
+        assert_shop_access(principal, scenario_tag)
+        assets = _get_db().list_marketing_assets(scenario_tag=scenario_tag, action_id=action_id)
+        return {"action_id": action_id, "scenario_tag": scenario_tag, "assets": assets}
+
+    @app.post("/api/v1/actions/{action_id}/assets", tags=["Actions"])
+    async def generate_action_marketing_assets(
+        action_id: int,
+        payload: GenerateMarketingAssetsRequest,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
+    ) -> dict[str, Any]:
+        """Generate ready-to-use Vietnamese marketing copy grounded in an ActionProposal."""
+        assert_shop_access(principal, payload.scenario_tag)
+        db = _get_db()
+        try:
+            assets = await run_in_threadpool(
+                generate_marketing_assets_for_action,
+                db=db,
+                action_id=action_id,
+                scenario_tag=payload.scenario_tag,
+                asset_types=payload.asset_types,
+                channel=payload.channel,
+                created_by=principal.email,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=404, detail=str(ve)) from ve
+        _record_audit(
+            request,
+            actor=principal.email,
+            actor_role=principal.role,
+            action="action.generate_marketing_assets",
+            scenario_tag=payload.scenario_tag,
+            target_type="action",
+            target_id=str(action_id),
+            details={"count": len(assets), "channel": payload.channel},
+        )
+        return {"action_id": action_id, "scenario_tag": payload.scenario_tag, "assets": assets}
+
+    @app.patch("/api/v1/marketing-assets/{asset_id}", tags=["Actions"])
+    def update_action_marketing_asset(
+        asset_id: int,
+        payload: UpdateMarketingAssetRequest,
+        principal: AuthPrincipal = Depends(require_roles("admin", "owner")),
+    ) -> dict[str, Any]:
+        """Update status, title, or content of a generated marketing asset."""
+        assert_shop_access(principal, payload.scenario_tag)
+        if payload.status is not None and payload.status.strip().upper() not in {
+            "DRAFT",
+            "APPROVED",
+            "PUBLISHED",
+        }:
+            raise HTTPException(
+                status_code=400, detail="status must be DRAFT, APPROVED, or PUBLISHED."
+            )
+        updated = _get_db().update_marketing_asset(
+            asset_id=asset_id,
+            scenario_tag=payload.scenario_tag,
+            status=payload.status,
+            title=scrub_pii(payload.title) if payload.title is not None else None,
+            content=scrub_pii(payload.content) if payload.content is not None else None,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Marketing asset {asset_id} not found.")
+        return updated
+
+    register_channel_analytics_routes(app, _get_db)
+    register_facebook_routes(app, _get_db, _record_audit)
+    register_website_bridge_routes(
+        app,
+        _get_db,
+        _record_audit,
+        _validate_analyzer_method,
+        http_post_fn=lambda *a, **kw: requests.post(*a, **kw),
+        http_get_fn=lambda *a, **kw: requests.get(*a, **kw),
+    )
+    register_offline_and_cskh_routes(app, _get_db)
 
     return app
 

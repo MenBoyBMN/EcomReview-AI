@@ -5,21 +5,21 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import BackgroundTasks
 
+from ecomreview.agent.graph_runner import EcomReviewGraphRunner
 from ecomreview.agent.insight_engine import InsightEngine
 from ecomreview.agent.reply_assistant import auto_reply_eligible_five_star_reviews
 from ecomreview.agent.tools_aggregator import detect_trend_alerts
-from ecomreview.alerts.notifier import notify_critical_reviews, notify_trend_alerts
-from ecomreview.analyze.factory import get_analyzer
+from ecomreview.alerts.notifier import dispatch_alert, notify_critical_reviews, notify_trend_alerts
 from ecomreview.connectors.factory import ensure_fresh_connector
 from ecomreview.db.database import DatabaseManager
-from ecomreview.ingest_service import ingest_review_batch
+from ecomreview.ingest_service import analyze_unparsed_reviews, ingest_review_batch
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,8 @@ QUEUE_LOW = "ecomreview_low"
 PRIORITY_QUEUES: tuple[str, ...] = (QUEUE_CRITICAL, QUEUE_DEFAULT, QUEUE_LOW)
 DEFAULT_QUEUE_NAME = QUEUE_DEFAULT
 DLQ_REDIS_KEY = "ecomreview:dlq"
+_REDIS_RETRY_COOLDOWN_SEC = 30.0
+_REDIS_DOWN_UNTIL: dict[str, float] = {}
 
 
 def resolve_queue_name(priority: str = "default") -> str:
@@ -45,13 +47,18 @@ def _get_redis_client():
     redis_url = os.getenv("REDIS_URL", "").strip()
     if not redis_url or os.getenv("ECOMREVIEW_QUEUE_DISABLE", "false").lower() == "true":
         return None
+    now = time.monotonic()
+    if _REDIS_DOWN_UNTIL.get(redis_url, 0.0) > now:
+        return None
     try:
         import redis
 
-        conn = redis.Redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
+        conn = redis.Redis.from_url(redis_url, socket_connect_timeout=0.5, socket_timeout=0.5)
         conn.ping()
+        _REDIS_DOWN_UNTIL.pop(redis_url, None)
         return conn
     except Exception as exc:
+        _REDIS_DOWN_UNTIL[redis_url] = time.monotonic() + _REDIS_RETRY_COOLDOWN_SEC
         logger.warning("Redis/RQ unavailable (%s); falling back to FastAPI BackgroundTasks.", exc)
         return None
 
@@ -152,10 +159,10 @@ def task_ingest_review_batch(
     scenario_tag: str,
     reviews: list[dict[str, Any]],
     analyzer_method: str,
-    db_path: str | None = None,
+    database_url: str | None = None,
 ) -> dict[str, Any]:
     """Worker task: ingest, sanitize, analyze a review batch and dispatch critical alerts."""
-    db = DatabaseManager(db_path=db_path or os.getenv("ECOMREVIEW_SQLITE_PATH"))
+    db = DatabaseManager(database_url=database_url)
     total = len(reviews)
 
     def _on_progress(processed: int, total_items: int) -> None:
@@ -178,12 +185,33 @@ def task_ingest_review_batch(
             analyzer_method=analyzer_method,
             progress_callback=_on_progress,
         )
-        dispatches = notify_critical_reviews(db=db, scenario_tag=scenario_tag, reviews=reviews)
+        try:
+            dispatches = notify_critical_reviews(db=db, scenario_tag=scenario_tag, reviews=reviews)
+        except Exception as alert_exc:
+            logger.warning(
+                "Critical alert dispatch skipped/failed for %s: %s", scenario_tag, alert_exc
+            )
+            dispatches = []
+        alerts_sent = len([d for d in dispatches if d.get("status") == "SENT"])
+        auto_plan_res: dict[str, Any] = {"triggered": False}
+        if alerts_sent > 0 or total >= 5:
+            try:
+                auto_plan_res = maybe_trigger_auto_plan(
+                    db=db,
+                    scenario_tag=scenario_tag,
+                    trigger_reason="ingest_batch",
+                    min_n=3,
+                )
+            except Exception as ap_exc:
+                logger.warning(
+                    "Auto-plan trigger failed after ingest for %s: %s", scenario_tag, ap_exc
+                )
         details = {
             **ingest_res,
             "processed_count": ingest_res["inserted_count"],
             "total_count": total,
-            "alerts_dispatched": len([d for d in dispatches if d.get("status") == "SENT"]),
+            "alerts_dispatched": alerts_sent,
+            "auto_plan_triggered": bool(auto_plan_res.get("triggered")),
         }
         db.log_job_complete(job_id, status="completed", details=details)
         return details
@@ -202,114 +230,65 @@ def task_run_analysis(
     scenario_tag: str,
     analyzer_method: str,
     min_n: int,
-    db_path: str | None = None,
+    database_url: str | None = None,
 ) -> dict[str, Any]:
     """Worker task: run ABSA on unparsed reviews, generate insights, and push Z-test alerts."""
-    db = DatabaseManager(db_path=db_path or os.getenv("ECOMREVIEW_SQLITE_PATH"))
+    db = DatabaseManager(database_url=database_url)
     try:
-        with db.get_connection(read_only=True) as conn:
-            unparsed = conn.execute(
-                """
-                SELECT r.* FROM reviews r
-                LEFT JOIN opinions o
-                  ON r.review_id = o.review_id AND r.scenario_tag = o.scenario_tag
-                WHERE r.scenario_tag = ?
-                GROUP BY r.review_id, r.scenario_tag
-                HAVING COUNT(o.id) = 0
-                """,
-                (scenario_tag,),
-            ).fetchall()
 
-        used_fallback = False
-        if unparsed:
-            analyzer = get_analyzer(analyzer_method)
-            total_unparsed = len(unparsed)
-            raw_workers = os.getenv("ECOMREVIEW_ANALYSIS_WORKERS", "").strip()
-            cfg_workers = int(raw_workers) if raw_workers.isdigit() else 6
-            eff_workers = max(1, min(16, cfg_workers, total_unparsed))
-
-            def _analyze_unparsed(row: Any) -> dict[str, Any]:
-                clean_raw = str(row["text_raw"])
-                res = analyzer.analyze_review(clean_raw)
-                fb = bool(getattr(analyzer, "last_used_fallback", False))
-                item_method = f"{analyzer_method}+b1_fallback" if fb else analyzer_method
-                ops = [
-                    {
-                        "aspect": op.aspect.value
-                        if hasattr(op.aspect, "value")
-                        else str(op.aspect),
-                        "polarity": op.polarity.value
-                        if hasattr(op.polarity, "value")
-                        else str(op.polarity),
-                        "evidence": op.evidence,
-                        "evidence_ok": getattr(op, "evidence_ok", True),
-                    }
-                    for op in res.opinions
-                ]
-                ov = str(
-                    row["overall_sentiment"]
-                    or (
-                        res.overall_sentiment.value
-                        if hasattr(res.overall_sentiment, "value")
-                        else str(res.overall_sentiment)
-                    )
-                ).lower()
-                return {
-                    "record": {
-                        "review_id": str(row["review_id"]),
-                        "scenario_tag": scenario_tag,
-                        "platform": str(row["platform"]),
-                        "shop": str(row["shop"]),
-                        "product": str(row["product"]),
-                        "rating": int(row["rating"] or 5),
-                        "text_raw": clean_raw,
-                        "text_norm": str(row["text_norm"]),
-                        "source": str(row["source"] or "api_upload"),
-                        "overall_sentiment": ov,
-                        "informative": bool(res.informative),
-                        "opinions": ops,
-                        "analyzer_method": item_method,
-                        "created_at": str(row["created_at"]) if row["created_at"] else None,
-                    },
-                    "used_fallback": fb,
-                }
-
-            if eff_workers > 1 and total_unparsed > 1:
-                with ThreadPoolExecutor(max_workers=eff_workers) as pool:
-                    analyzed_items = list(pool.map(_analyze_unparsed, unparsed))
-            else:
-                analyzed_items = [_analyze_unparsed(r) for r in unparsed]
-
-            used_fallback = any(item["used_fallback"] for item in analyzed_items)
-            records = [item["record"] for item in analyzed_items]
-            raw_bs = os.getenv("ECOMREVIEW_DB_BATCH_SIZE", "").strip()
-            batch_size = max(10, min(500, int(raw_bs))) if raw_bs.isdigit() else 100
-            processed = 0
-            for start in range(0, len(records), batch_size):
-                chunk = records[start : start + batch_size]
-                processed += db.bulk_upsert_reviews_and_opinions(chunk, chunk_size=batch_size)
+        def _on_progress(processed: int, total_items: int) -> None:
+            if processed == total_items or processed % 10 == 0:
                 db.update_job_progress(
                     job_id,
                     {
                         "scenario_tag": scenario_tag,
                         "processed_count": processed,
-                        "total_count": total_unparsed,
+                        "total_count": total_items,
                     },
                 )
 
-        effective_method = f"{analyzer_method}+b1_fallback" if used_fallback else analyzer_method
+        analysis_res = analyze_unparsed_reviews(
+            db=db,
+            scenario_tag=scenario_tag,
+            analyzer_method=analyzer_method,
+            progress_callback=_on_progress,
+        )
         engine = InsightEngine(db=db)
         insights = engine.generate_insights(scenario_tag=scenario_tag, min_n=min_n, persist=True)
         alerts = detect_trend_alerts(scenario_tag=scenario_tag, min_n=min_n, db=db)
-        dispatches = notify_trend_alerts(db=db, scenario_tag=scenario_tag, alerts=alerts)
+        try:
+            dispatches = notify_trend_alerts(db=db, scenario_tag=scenario_tag, alerts=alerts)
+        except Exception as alert_exc:
+            logger.warning(
+                "Trend alert dispatch skipped/failed for %s: %s", scenario_tag, alert_exc
+            )
+            dispatches = []
+
+        auto_plan_res: dict[str, Any] = {"triggered": False}
+        if alerts:
+            try:
+                auto_plan_res = maybe_trigger_auto_plan(
+                    db=db,
+                    scenario_tag=scenario_tag,
+                    trigger_reason="ztest_spike",
+                    min_n=min_n,
+                )
+            except Exception as ap_exc:
+                logger.warning(
+                    "Auto-plan trigger failed on analysis for %s: %s", scenario_tag, ap_exc
+                )
 
         details = {
             "scenario_tag": scenario_tag,
-            "analyzer_method": effective_method,
-            "unparsed_count": len(unparsed),
+            "analyzer_method": analysis_res["analyzer_method"],
+            "fallback_triggered": analysis_res["fallback_triggered"],
+            "analyzer_breakdown": analysis_res["analyzer_breakdown"],
+            "switch_reasons": analysis_res["switch_reasons"],
+            "unparsed_count": analysis_res["unparsed_count"],
             "insights_generated": len(insights),
             "alerts_detected": len(alerts),
             "alerts_dispatched": len([d for d in dispatches if d.get("status") == "SENT"]),
+            "auto_plan_triggered": bool(auto_plan_res.get("triggered")),
         }
         db.log_job_complete(job_id, status="completed", details=details)
         return details
@@ -367,12 +346,12 @@ def task_sync_marketplace_reviews(
     job_id: int,
     scenario_tag: str,
     platform: str,
-    analyzer_method: str = "a1_gemini_v2",
+    analyzer_method: str = "auto",
     limit: int = 100,
-    db_path: str | None = None,
+    database_url: str | None = None,
 ) -> dict[str, Any]:
     """Worker task: pull new reviews from connected Shopee/TikTok shop, analyze & alert."""
-    db = DatabaseManager(db_path=db_path or os.getenv("ECOMREVIEW_SQLITE_PATH"))
+    db = DatabaseManager(database_url=database_url)
     clean_plat = platform.strip().lower()
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
@@ -397,7 +376,15 @@ def task_sync_marketplace_reviews(
                 analyzer_method=analyzer_method,
             )
             inserted_count = int(ingest_res.get("inserted_count", 0))
-            dispatches = notify_critical_reviews(db=db, scenario_tag=scenario_tag, reviews=fetched)
+            try:
+                dispatches = notify_critical_reviews(
+                    db=db, scenario_tag=scenario_tag, reviews=fetched
+                )
+            except Exception as alert_exc:
+                logger.warning(
+                    "Critical alert dispatch skipped/failed for %s: %s", scenario_tag, alert_exc
+                )
+                dispatches = []
             alerts_sent = len([d for d in dispatches if d.get("status") == "SENT"])
 
             shop_info = db.get_pilot_shop(scenario_tag, include_secret=False)
@@ -417,8 +404,18 @@ def task_sync_marketplace_reviews(
                         priority="critical",
                         reply_id=int(rid_reply),
                         scenario_tag=scenario_tag,
-                        db_path=db_path,
+                        database_url=database_url,
                     )
+            if inserted_count > 0:
+                try:
+                    maybe_trigger_auto_plan(
+                        db=db,
+                        scenario_tag=scenario_tag,
+                        trigger_reason=f"sync_{clean_plat}",
+                        min_n=3,
+                    )
+                except Exception as ap_exc:
+                    logger.warning("Auto-plan failed after sync for %s: %s", scenario_tag, ap_exc)
 
         db.record_marketplace_sync_result(
             scenario_tag=scenario_tag,
@@ -460,10 +457,10 @@ def task_sync_marketplace_reviews(
 def task_push_marketplace_reply(
     reply_id: int,
     scenario_tag: str,
-    db_path: str | None = None,
+    database_url: str | None = None,
 ) -> dict[str, Any]:
     """Worker task: push a G1-G6 verified CSKH reply directly to Shopee or TikTok Shop."""
-    db = DatabaseManager(db_path=db_path or os.getenv("ECOMREVIEW_SQLITE_PATH"))
+    db = DatabaseManager(database_url=database_url)
     with db.get_connection(read_only=True) as conn:
         row = conn.execute(
             """
@@ -497,6 +494,17 @@ def task_push_marketplace_reply(
 
     try:
         connector = ensure_fresh_connector(db, mp_conn)
+        if not getattr(connector, "supports_reply", True):
+            db.update_review_reply_external_sync(
+                reply_id,
+                "LOCAL_ONLY",
+                "Kênh này chỉ hỗ trợ đồng bộ phản hồi một chiều.",
+            )
+            return {
+                "reply_id": reply_id,
+                "platform": platform,
+                "status": "local_only",
+            }
         resp = connector.post_reply(str(row["review_id"]), str(row["reply_text"]))
         db.update_review_reply_external_sync(reply_id, "PUSHED", None)
         return {"reply_id": reply_id, "status": "pushed", "platform": platform, "response": resp}
@@ -513,11 +521,11 @@ def task_push_marketplace_reply(
 
 
 def run_scheduled_marketplace_sync(
-    analyzer_method: str = "a1_gemini_v2",
-    db_path: str | None = None,
+    analyzer_method: str = "auto",
+    database_url: str | None = None,
 ) -> list[dict[str, Any]]:
     """Scan active auto-sync shop connections and enqueue due marketplace sync jobs."""
-    db = DatabaseManager(db_path=db_path or os.getenv("ECOMREVIEW_SQLITE_PATH"))
+    db = DatabaseManager(database_url=database_url)
     connections = db.list_marketplace_connections(only_auto_sync=True, include_tokens=False)
     now_dt = datetime.now(timezone.utc)
     triggered: list[dict[str, Any]] = []
@@ -542,7 +550,7 @@ def run_scheduled_marketplace_sync(
             scenario_tag=scenario_tag,
             platform=platform,
             analyzer_method=analyzer_method,
-            db_path=db_path,
+            database_url=database_url,
         )
         triggered.append(
             {
@@ -559,13 +567,13 @@ def task_send_weekly_digest(
     scenario_tag: str,
     force: bool = False,
     as_of: str | None = None,
-    db_path: str | None = None,
+    database_url: str | None = None,
 ) -> dict[str, Any]:
     """Worker task: compile deterministic weekly digest and dispatch to configured channels."""
     from ecomreview.alerts.notifier import dispatch_alert
     from ecomreview.reporting import build_weekly_digest
 
-    db = DatabaseManager(db_path=db_path or os.getenv("ECOMREVIEW_SQLITE_PATH"))
+    db = DatabaseManager(database_url=database_url)
     digest = build_weekly_digest(scenario_tag=scenario_tag, db=db, as_of=as_of)
     dedup_key = f"weekly_digest:{scenario_tag}:{digest['week_key']}"
     dispatches = dispatch_alert(
@@ -582,7 +590,7 @@ def task_send_weekly_digest(
 
 
 def run_scheduled_weekly_digests(
-    db_path: str | None = None,
+    database_url: str | None = None,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Trigger Monday morning ICT weekly digests for opted-in shops with per-week dedup."""
@@ -595,7 +603,7 @@ def run_scheduled_weekly_digests(
 
     iso_cal = ict_now.isocalendar()
     week_key = f"{iso_cal.year}-W{iso_cal.week:02d}"
-    db = DatabaseManager(db_path=db_path or os.getenv("ECOMREVIEW_SQLITE_PATH"))
+    db = DatabaseManager(database_url=database_url)
     shops = db.list_pilot_shops()
     triggered: list[dict[str, Any]] = []
 
@@ -626,10 +634,122 @@ def run_scheduled_weekly_digests(
             scenario_tag=stag,
             force=False,
             as_of=ict_now.strftime("%Y-%m-%d"),
-            db_path=db_path,
+            database_url=database_url,
         )
         triggered.append({"scenario_tag": stag, "week_key": week_key, "queue_backend": backend})
     return triggered
+
+
+def maybe_trigger_auto_plan(
+    db: DatabaseManager,
+    scenario_tag: str,
+    trigger_reason: str = "event",
+    min_n: int = 3,
+    force: bool = False,
+    use_llm: bool | None = None,
+) -> dict[str, Any]:
+    """Run EcomReviewGraphRunner autonomously when shop enabled auto_plan and cooldown elapsed."""
+    shop = db.get_pilot_shop(scenario_tag, include_secret=False)
+    if not shop or not shop.get("is_active", True):
+        return {"triggered": False, "reason": "shop_inactive"}
+    cfg = dict(shop.get("alert_config") or {})
+    if not force and not cfg.get("auto_plan_enabled"):
+        return {"triggered": False, "reason": "disabled"}
+
+    cooldown_hours = max(1, min(168, int(cfg.get("auto_plan_cooldown_hours") or 24)))
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(hours=cooldown_hours)
+    if not force:
+        with db.get_connection(read_only=True) as conn:
+            recent = conn.execute(
+                """
+                SELECT id, completed_at, created_at FROM system_jobs_audit
+                WHERE scenario_tag = ? AND job_type = 'auto_plan' AND LOWER(status) = 'completed'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (scenario_tag,),
+            ).fetchone()
+        if recent:
+            last_dt = _parse_iso_dt(recent["completed_at"] or recent["created_at"])
+            if last_dt is not None and last_dt > cutoff_dt:
+                return {"triggered": False, "reason": "cooldown_active"}
+
+    job_id = db.log_job_start(
+        job_type="auto_plan",
+        scenario_tag=scenario_tag,
+        details={"scenario_tag": scenario_tag, "trigger_reason": trigger_reason},
+    )
+    try:
+        runner = EcomReviewGraphRunner(db=db, use_llm=use_llm)
+        res = runner.run_scenario(
+            scenario_tag=scenario_tag,
+            min_n=min_n,
+            max_actions=5,
+            persist_db=True,
+        )
+        actions_cnt = int(res.get("actions_count") or len(res.get("actions") or []))
+        db.log_job_complete(
+            job_id,
+            status="completed",
+            details={
+                "scenario_tag": scenario_tag,
+                "trigger_reason": trigger_reason,
+                "actions_count": actions_cnt,
+                "run_id": res.get("run_id"),
+            },
+        )
+        if actions_cnt > 0:
+            try:
+                dispatch_alert(
+                    db=db,
+                    scenario_tag=scenario_tag,
+                    dedup_key=f"auto_plan:{scenario_tag}:{res.get('run_id')}",
+                    severity="INFO",
+                    title=f"AI Agent đã tự động lập {actions_cnt} đề xuất hành động mới",
+                    message_text=(
+                        f"Nguồn kích hoạt: {trigger_reason}. "
+                        "Vui lòng mở mục Kế hoạch Hành động để xem xét và phê duyệt."
+                    ),
+                    payload={
+                        "type": "auto_plan",
+                        "actions_count": actions_cnt,
+                        "run_id": res.get("run_id"),
+                    },
+                )
+            except Exception:
+                pass
+        return {"triggered": True, "job_id": job_id, "actions_count": actions_cnt}
+    except Exception as exc:
+        db.log_job_complete(
+            job_id,
+            status="failed",
+            details={"scenario_tag": scenario_tag, "error": str(exc)},
+        )
+        raise
+
+
+def run_scheduled_auto_plans(
+    database_url: str | None = None,
+) -> list[dict[str, Any]]:
+    """Scan shops with auto_plan_enabled and run autonomous planning when cooldown elapsed."""
+    db = DatabaseManager(database_url=database_url)
+    results: list[dict[str, Any]] = []
+    for shop in db.list_pilot_shops():
+        cfg = dict(shop.get("alert_config") or {})
+        if not cfg.get("auto_plan_enabled"):
+            continue
+        stag = str(shop["slug"])
+        try:
+            res = maybe_trigger_auto_plan(
+                db=db,
+                scenario_tag=stag,
+                trigger_reason="scheduled",
+                min_n=3,
+            )
+            if res.get("triggered"):
+                results.append({"scenario_tag": stag, **res})
+        except Exception as exc:
+            logger.warning("Scheduled auto-plan failed for %s: %s", stag, exc)
+    return results
 
 
 # CreBy: MenBoyBMN

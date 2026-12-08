@@ -21,8 +21,7 @@ class TestAsyncQueueSlaAndImplemented:
     def test_upload_file_async_mode_completes_and_updates_progress(self, tmp_path, monkeypatch):
         monkeypatch.setenv("ECOMREVIEW_ENV", "development")
         monkeypatch.setenv("ECOMREVIEW_QUEUE_DISABLE", "true")
-        db_file = tmp_path / "async_upload.db"
-        app = create_app(db_path=str(db_file))
+        app = create_app()
         client = TestClient(app)
 
         csv_content = (
@@ -64,8 +63,7 @@ class TestAsyncQueueSlaAndImplemented:
     def test_mark_action_implemented_updates_impact_milestone(self, tmp_path, monkeypatch):
         monkeypatch.setenv("ECOMREVIEW_ENV", "development")
         monkeypatch.setenv("ECOMREVIEW_TRACE_DIR", str(tmp_path / "traces"))
-        db_file = tmp_path / "impl_impact.db"
-        app = create_app(db_path=str(db_file))
+        app = create_app()
         client = TestClient(app)
 
         reviews = [
@@ -129,7 +127,7 @@ class TestAsyncQueueSlaAndImplemented:
         assert r_imp.json()["milestone_date"] == "2026-09-15"
 
     def test_bulk_upsert_idempotency_and_parallel_ingest_speed(self, tmp_path, monkeypatch):
-        db = DatabaseManager(db_path=str(tmp_path / "bulk.db"), db_backend="sqlite")
+        db = DatabaseManager()
         records = [
             {
                 "review_id": f"blk_{i:04d}",
@@ -254,9 +252,7 @@ class TestAsyncQueueSlaAndImplemented:
         monkeypatch.setenv("ECOMREVIEW_QUEUE_DISABLE", "true")
         monkeypatch.setenv("ECOMREVIEW_TENANT_MAX_JOBS_PER_MIN", "2")
         monkeypatch.delenv("ECOMREVIEW_API_KEY", raising=False)
-
-        db_file = tmp_path / "quota_dlq.db"
-        db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+        db = DatabaseManager()
         db.create_pilot_shop(slug="shop_a", name="Shop A")
         db.create_pilot_shop(slug="shop_b", name="Shop B")
         db.upsert_user(
@@ -276,7 +272,7 @@ class TestAsyncQueueSlaAndImplemented:
         failed_jid = db.log_job_start("marketplace_sync", scenario_tag="shop_a")
         db.log_job_complete(failed_jid, status="failed", details={"error": "Upstream timeout"})
 
-        app = create_app(db_path=str(db_file))
+        app = create_app()
         owner_client = TestClient(app, base_url="https://testserver")
         owner_client.post(
             "/api/v1/auth/login",

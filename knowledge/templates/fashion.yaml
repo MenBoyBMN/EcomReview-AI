@@ -14,6 +14,26 @@ aspect_labels:
   CUSTOMER_SERVICE: "Tư vấn & Đổi trả"
   ACCESSIBILITY_DESIGN: "Màu sắc & Kiểu dáng"
 
+aspect_descriptions:
+  WATERPROOF: "Độ thấm hút mồ hôi, phai màu khi giặt, ra màu sang quần áo khác."
+  MATERIAL_DURABILITY: "Chất vải dày/mỏng, xù lông, chỉ thừa, đường may, khóa kéo, cúc áo."
+  FIT_SIZE: "Form dáng, kích cỡ (S/M/L/XL), mặc vừa, chật, rộng, dài hay ngắn."
+  COMFORT_USABILITY: "Độ thoáng mát, mềm mại, không cấn ngứa cổ, dễ vận động khi mặc."
+  PRICE_VALUE: "Giá bán so với chất lượng vải và đường may."
+  PACKAGING_SHIPPING: "Túi zip, hộp đóng gói, giao đúng/sai phân loại và tốc độ vận chuyển."
+  CUSTOMER_SERVICE: "Tư vấn chọn size, hỗ trợ đổi trả size/mẫu và thái độ shop."
+  ACCESSIBILITY_DESIGN: "Màu sắc chuẩn ảnh hay lệch tông, kiểu dáng thời trang, lên dáng đẹp."
+
+aspect_keywords:
+  WATERPROOF: ["thấm", "hút", "phai", "ra màu", "giặt", "loang"]
+  MATERIAL_DURABILITY: ["vải", "chỉ thừa", "đường may", "khóa", "cúc", "xù", "dày", "mỏng", "rách", "chất liệu"]
+  FIT_SIZE: ["size", "form", "phom", "rộng", "chật", "ngắn", "dài", "vừa", "eo", "vai"]
+  COMFORT_USABILITY: ["mát", "nóng", "bí", "mềm", "ngứa", "thoải mái", "nhẹ", "dễ chịu"]
+  PRICE_VALUE: ["giá", "tiền", "đắt", "rẻ", "đáng", "hợp lý"]
+  PACKAGING_SHIPPING: ["giao", "ship", "đóng gói", "túi", "hộp", "nhầm", "vận chuyển"]
+  CUSTOMER_SERVICE: ["tư vấn", "đổi size", "đổi trả", "cskh", "hỗ trợ", "nhắn tin"]
+  ACCESSIBILITY_DESIGN: ["màu", "kiểu", "dáng", "đẹp", "xấu", "chuẩn ảnh", "mẫu"]
+
 guardrails:
   overclaim_keywords:
     - "không bao giờ xù lông"

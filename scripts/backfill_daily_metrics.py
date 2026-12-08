@@ -24,13 +24,13 @@ def main() -> int:
         help="Optional single scenario_tag to backfill (defaults to all scenarios).",
     )
     parser.add_argument(
-        "--db-path",
-        default=os.getenv("ECOMREVIEW_SQLITE_PATH"),
-        help="Optional SQLite DB path override.",
+        "--database-url",
+        default=os.getenv("DATABASE_URL"),
+        help="Optional PostgreSQL database URL override.",
     )
     args = parser.parse_args()
 
-    db = DatabaseManager(db_path=args.db_path)
+    db = DatabaseManager(database_url=args.database_url)
     summary = db.backfill_daily_aspect_metrics(scenario_tag=args.scenario_tag)
     print(f"Backfill completed: {summary}")
     return 0

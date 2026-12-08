@@ -168,7 +168,7 @@ class TestHybridCriticTenFaults:
         assert len(rep.violations) == 0
 
     def test_state_graph_runner_end_to_end(self, tmp_path):
-        db = DatabaseManager(tmp_path / "test_graph.db")
+        db = DatabaseManager()
         for i in range(10):
             pol = "negative" if i < 6 else "positive"
             db.upsert_review_and_opinions(

@@ -7,6 +7,9 @@ and negation handling for Vietnamese e-commerce customer feedback.
 
 import re
 
+import yaml
+
+from ecomreview.agent.playbook_loader import normalize_industry, resolve_playbook_path
 from ecomreview.normalize import normalize_social_text
 from ecomreview.schemas import Aspect, AspectOpinion, Polarity, ReviewAnalysis
 
@@ -255,6 +258,21 @@ POSITIVE_WORDS = {
     "tien",
     "được",
     "duoc",
+    "ngon",
+    "tươi",
+    "tuoi",
+    "nhiệt tình",
+    "nhiet tinh",
+    "chu đáo",
+    "chu dao",
+    "sạch",
+    "sach",
+    "sạch sẽ",
+    "sach se",
+    "thư giãn",
+    "thu gian",
+    "chuyên nghiệp",
+    "chuyen nghiep",
 }
 
 NEGATIVE_WORDS = {
@@ -302,6 +320,20 @@ NEGATIVE_WORDS = {
     "hoi",
     "thất vọng",
     "that vong",
+    "thiu",
+    "nguội",
+    "nguoi",
+    "mặn",
+    "man",
+    "tràn",
+    "tran",
+    "ồn",
+    "thô lỗ",
+    "tho lo",
+    "chặt chém",
+    "chat chem",
+    "kích ứng",
+    "kich ung",
 }
 
 NEGATION_WORDS = {
@@ -335,12 +367,50 @@ def _is_messaging_chat(tokens: list[str], idx: int) -> bool:
     return False
 
 
-class B1RuleAnalyzer:
-    """Rule and lexicon-based ABSA analyzer for raincoat e-commerce reviews."""
+def _build_industry_lexicon(industry: str | None) -> dict[Aspect, list[str]]:
+    """Build aspect keyword lexicon for non-raincoat industries from YAML template."""
+    eff_ind = normalize_industry(industry)
+    if eff_ind == "raincoat":
+        return ASPECT_LEXICON
 
-    def __init__(self, window_size: int = 5, enable_norm: bool = True):
+    lex: dict[Aspect, list[str]] = {asp: [] for asp in ASPECT_LEXICON}
+    # Universal commerce/service keywords always helpful across industries
+    lex[Aspect.PRICE_VALUE] = list(ASPECT_LEXICON[Aspect.PRICE_VALUE])
+    lex[Aspect.PACKAGING_SHIPPING] = list(ASPECT_LEXICON[Aspect.PACKAGING_SHIPPING])
+    lex[Aspect.CUSTOMER_SERVICE] = list(ASPECT_LEXICON[Aspect.CUSTOMER_SERVICE])
+
+    pb_path = resolve_playbook_path(eff_ind)
+    if pb_path.exists():
+        try:
+            data = yaml.safe_load(pb_path.read_text(encoding="utf-8")) or {}
+            raw_kws = data.get("aspect_keywords") or {}
+            for asp in Aspect:
+                if asp == Aspect.GENERAL:
+                    continue
+                extra = [
+                    str(k).strip().lower() for k in (raw_kws.get(asp.value) or []) if str(k).strip()
+                ]
+                merged = list(dict.fromkeys(extra + lex.get(asp, [])))
+                if merged:
+                    lex[asp] = merged
+        except Exception:
+            return ASPECT_LEXICON
+    return lex
+
+
+class B1RuleAnalyzer:
+    """Rule and lexicon-based ABSA analyzer for Vietnamese SME reviews."""
+
+    def __init__(
+        self,
+        window_size: int = 5,
+        enable_norm: bool = True,
+        industry: str | None = None,
+    ):
         self.window_size = window_size
         self.enable_norm = enable_norm
+        self.industry = normalize_industry(industry) if industry else "raincoat"
+        self.aspect_lexicon = _build_industry_lexicon(self.industry)
 
     def _score_tokens(
         self, sub_tokens: list[str], global_offset: int = 0, full_tokens: list[str] | None = None
@@ -427,7 +497,7 @@ class B1RuleAnalyzer:
         detected_aspects: set[Aspect] = set()
 
         # Iterate over all defined aspects and their keyword lexicons
-        for aspect, keywords in ASPECT_LEXICON.items():
+        for aspect, keywords in self.aspect_lexicon.items():
             for kw in keywords:
                 kw_tokens = kw.split()
                 kw_len = len(kw_tokens)

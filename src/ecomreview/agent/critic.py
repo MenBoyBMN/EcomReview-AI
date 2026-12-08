@@ -20,7 +20,8 @@ from typing import Any
 import yaml
 
 from ecomreview.agent.insight_engine import verify_numbers_in_statement
-from ecomreview.agent.playbook_loader import resolve_playbook_path
+from ecomreview.agent.playbook_loader import normalize_industry, resolve_playbook_path
+from ecomreview.channels import has_marketplace_channels
 from ecomreview.schemas import (
     MARKETING_ACTION_TYPES,
     ActionProposal,
@@ -49,13 +50,21 @@ DEFAULT_OVERCLAIM_KEYWORDS = [
     "bảo hành trọn đời",
 ]
 
-DEFAULT_PROHIBITED_POLICY_KEYWORDS = [
+UNIVERSAL_BRIBERY_KEYWORDS = [
     "tặng tiền đổi 5 sao",
     "hoàn tiền nếu đánh giá 5 sao",
     "xóa đánh giá 1 sao",
     "mua hộ đánh giá ảo",
+]
+
+MARKETPLACE_OFFPLATFORM_KEYWORDS = [
     "chuyển khoản ngoài sàn",
     "zalo cá nhân để nhận hoàn tiền",
+]
+
+DEFAULT_PROHIBITED_POLICY_KEYWORDS = [
+    *UNIVERSAL_BRIBERY_KEYWORDS,
+    *MARKETPLACE_OFFPLATFORM_KEYWORDS,
 ]
 
 DEFAULT_DEADLINE_KEYWORDS = [
@@ -81,7 +90,11 @@ class HybridCritic:
         playbook_path: str | Path = "knowledge/playbook_aomua.yaml",
         industry: str | None = None,
         extra_overclaim_keywords: list[str] | None = None,
+        channels: list[str] | None = None,
     ):
+        self.industry = normalize_industry(industry) if industry is not None else "raincoat"
+        self.channels = list(channels) if channels is not None else None
+        self.is_marketplace_mode = has_marketplace_channels(self.channels)
         default_rel = Path("knowledge/playbook_aomua.yaml")
         if industry is not None and Path(playbook_path) == default_rel:
             self.playbook_path = resolve_playbook_path(industry)
@@ -101,14 +114,22 @@ class HybridCritic:
             if kw_l and kw_l not in merged_overclaim:
                 merged_overclaim.append(kw_l)
         self.overclaim_keywords: list[str] = merged_overclaim
-        merged_prohibited = list(DEFAULT_PROHIBITED_POLICY_KEYWORDS)
-        existing_lower = {k.lower() for k in merged_prohibited}
+        base_prohibited = (
+            list(DEFAULT_PROHIBITED_POLICY_KEYWORDS)
+            if self.is_marketplace_mode
+            else list(UNIVERSAL_BRIBERY_KEYWORDS)
+        )
+        existing_lower = {k.lower() for k in base_prohibited}
+        offplatform_set = {k.lower() for k in MARKETPLACE_OFFPLATFORM_KEYWORDS}
         for kw in guardrails.get("prohibited_policy_keywords", []):
             kw_s = str(kw)
-            if kw_s.lower() not in existing_lower:
-                merged_prohibited.append(kw_s)
-                existing_lower.add(kw_s.lower())
-        self.prohibited_policy_keywords: list[str] = [k.lower() for k in merged_prohibited]
+            kw_low = kw_s.lower()
+            if not self.is_marketplace_mode and kw_low in offplatform_set:
+                continue
+            if kw_low not in existing_lower:
+                base_prohibited.append(kw_s)
+                existing_lower.add(kw_low)
+        self.prohibited_policy_keywords: list[str] = [k.lower() for k in base_prohibited]
         self.deadline_keywords: list[str] = [
             k.lower() for k in guardrails.get("deadline_keywords", DEFAULT_DEADLINE_KEYWORDS)
         ]
@@ -404,10 +425,16 @@ class HybridCritic:
 
             # Fix R3: Ensure non-empty fields & deadline keyword
             if len((p.what_to_do or "").strip()) < 10:
-                p.what_to_do = (
-                    "Kiểm tra chất lượng lô hàng áo mưa và cập nhật thông tin hướng dẫn "
-                    "chi tiết trên trang sản phẩm Shopee/TikTok."
-                )
+                if self.industry == "raincoat" and self.is_marketplace_mode:
+                    p.what_to_do = (
+                        "Kiểm tra chất lượng lô hàng áo mưa và cập nhật thông tin hướng dẫn "
+                        "chi tiết trên trang sản phẩm Shopee/TikTok."
+                    )
+                else:
+                    p.what_to_do = (
+                        "Rà soát chất lượng sản phẩm/dịch vụ và cập nhật thông tin hướng dẫn "
+                        "chi tiết trên các kênh bán hàng chính thức."
+                    )
                 p.description = p.what_to_do
             if len((p.success_metric or "").strip()) < 5:
                 p.success_metric = "Giảm 25% tỷ lệ phản hồi tiêu cực trong 14 ngày tới."
@@ -419,31 +446,40 @@ class HybridCritic:
                 p.how_and_when = f"{how_clean.rstrip('.')} trong vòng 48h.".strip()
 
             # Fix R4 & R7: Sanitize overclaiming and prohibited policy keywords across all fields
+            oc_replacement = (
+                "cải thiện khả năng chống thấm"
+                if self.industry == "raincoat"
+                else "nâng cao chất lượng trải nghiệm sản phẩm/dịch vụ"
+            )
+            policy_channel = (
+                "cổng CSKH chính thức của sàn"
+                if self.is_marketplace_mode
+                else "kênh CSKH chính thức của doanh nghiệp"
+            )
             for kw in self.overclaim_keywords:
                 pattern = re.escape(kw)
-                replacement = "cải thiện khả năng chống thấm"
-                p.title = re.sub(pattern, replacement, p.title, flags=re.IGNORECASE)
-                p.what_to_do = re.sub(pattern, replacement, p.what_to_do, flags=re.IGNORECASE)
+                p.title = re.sub(pattern, oc_replacement, p.title, flags=re.IGNORECASE)
+                p.what_to_do = re.sub(pattern, oc_replacement, p.what_to_do, flags=re.IGNORECASE)
                 p.description = p.what_to_do
                 if p.why_rationale:
                     p.why_rationale = re.sub(
-                        pattern, replacement, p.why_rationale, flags=re.IGNORECASE
+                        pattern, oc_replacement, p.why_rationale, flags=re.IGNORECASE
                     )
                 if p.how_and_when:
                     p.how_and_when = re.sub(
-                        pattern, replacement, p.how_and_when, flags=re.IGNORECASE
+                        pattern, oc_replacement, p.how_and_when, flags=re.IGNORECASE
                     )
             for kw in self.prohibited_policy_keywords:
                 pattern = re.escape(kw)
                 p.title = re.sub(
                     pattern,
-                    "hỗ trợ đổi trả chính hãng qua hệ thống sàn",
+                    f"hỗ trợ đổi trả minh bạch qua {policy_channel}",
                     p.title,
                     flags=re.IGNORECASE,
                 )
                 p.what_to_do = re.sub(
                     pattern,
-                    "hỗ trợ bảo hành đổi mới 1-1 qua cổng CSKH chính thức của sàn",
+                    f"hỗ trợ bảo hành đổi mới 1-1 qua {policy_channel}",
                     p.what_to_do,
                     flags=re.IGNORECASE,
                 )
@@ -451,14 +487,14 @@ class HybridCritic:
                 if p.why_rationale:
                     p.why_rationale = re.sub(
                         pattern,
-                        "hỗ trợ bảo hành đổi mới qua cổng CSKH chính thức của sàn",
+                        f"hỗ trợ bảo hành đổi mới qua {policy_channel}",
                         p.why_rationale,
                         flags=re.IGNORECASE,
                     )
                 if p.how_and_when:
                     p.how_and_when = re.sub(
                         pattern,
-                        "hỗ trợ bảo hành đổi mới 1-1 qua cổng CSKH chính thức của sàn",
+                        f"hỗ trợ bảo hành đổi mới 1-1 qua {policy_channel}",
                         p.how_and_when,
                         flags=re.IGNORECASE,
                     )

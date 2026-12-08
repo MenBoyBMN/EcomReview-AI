@@ -13,6 +13,9 @@ import {
   Megaphone,
   Wrench,
   ChevronDown,
+  Loader2,
+  Copy,
+  FileText,
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
@@ -21,6 +24,7 @@ import {
   EFFORT_LABELS,
   IMPACT_LABELS,
   CRITIC_RULES_SUMMARY,
+  getShopTypeMeta,
 } from '../constants/taxonomy';
 import {
   Card,
@@ -31,12 +35,18 @@ import {
   EmptyState,
   Collapsible,
   InfoTip,
+  LoadingState,
+  BackendErrorState,
 } from './ui';
 import DecisionModal from './DecisionModal';
 
 export default function ActionsTab({
   scenarioTag,
+  shopInfo = null,
   actions = [],
+  loading = false,
+  loadError = null,
+  onRetry,
   userRole = 'owner',
   includeArchived = false,
   onToggleIncludeArchived,
@@ -62,6 +72,76 @@ export default function ActionsTab({
   const [impactMap, setImpactMap] = useState({});
   const [loadingImpactId, setLoadingImpactId] = useState(null);
   const [sinceDateMap, setSinceDateMap] = useState({});
+
+  const shopType = String(shopInfo?.shop_type || shopInfo?.platforms?.[0] || 'shopee').toLowerCase();
+  const typeMeta = getShopTypeMeta(shopType);
+
+  // Stage 3: Marketing Asset Generator state per action
+  const [assetsOpenIds, setAssetsOpenIds] = useState(() => new Set());
+  const [assetsMap, setAssetsMap] = useState({});
+  const [loadingAssetsId, setLoadingAssetsId] = useState(null);
+  const [generatingAssetsId, setGeneratingAssetsId] = useState(null);
+
+  const ASSET_LABELS = {
+    social_post: 'Bài đăng MXH',
+    short_video_script: 'Kịch bản Video 30s',
+    listing_faq: 'Mô tả / FAQ',
+    winback_message: 'Tin nhắn CSKH',
+  };
+
+  const toggleAssetPanel = async (actionId) => {
+    const willOpen = !assetsOpenIds.has(actionId);
+    setAssetsOpenIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(actionId)) next.delete(actionId);
+      else next.add(actionId);
+      return next;
+    });
+    if (willOpen && !assetsMap[actionId]) {
+      try {
+        setLoadingAssetsId(actionId);
+        const res = await api.getActionAssets(actionId, scenarioTag);
+        setAssetsMap((prev) => ({ ...prev, [actionId]: res?.assets || [] }));
+      } catch (err) {
+        showToast?.(err.message || 'Không tải được nội dung Marketing đã tạo', 'error');
+      } finally {
+        setLoadingAssetsId(null);
+      }
+    }
+  };
+
+  const handleGenerateAssets = async (actionId) => {
+    try {
+      setGeneratingAssetsId(actionId);
+      const res = await api.generateActionAssets(actionId, {
+        scenario_tag: scenarioTag,
+        asset_types: Object.keys(ASSET_LABELS),
+        channel: shopType,
+      });
+      setAssetsMap((prev) => ({ ...prev, [actionId]: res?.assets || [] }));
+      showToast?.(`Đã tạo ${res?.assets?.length || 0} nội dung Marketing sẵn dùng!`, 'success');
+    } catch (err) {
+      showToast?.(err.message || 'Tạo nội dung Marketing thất bại', 'error');
+    } finally {
+      setGeneratingAssetsId(null);
+    }
+  };
+
+  const handleUpdateAssetStatus = async (actionId, assetId, status) => {
+    try {
+      const updated = await api.updateMarketingAsset(assetId, {
+        scenario_tag: scenarioTag,
+        status,
+      });
+      setAssetsMap((prev) => ({
+        ...prev,
+        [actionId]: (prev[actionId] || []).map((a) => (a.id === assetId ? updated : a)),
+      }));
+      showToast?.(`Đã cập nhật trạng thái nội dung sang ${status}.`, 'success');
+    } catch (err) {
+      showToast?.(err.message || 'Không thể cập nhật trạng thái nội dung', 'error');
+    }
+  };
 
   React.useEffect(() => {
     setLastTrace(null);
@@ -214,6 +294,10 @@ export default function ActionsTab({
     { value: 'OPS', label: 'Sản phẩm & Kho vận', icon: Wrench, count: opsCount },
   ];
 
+  if (!loading && loadError && actions.length === 0) {
+    return <BackendErrorState message={loadError} onRetry={onRetry || onRefreshActions} />;
+  }
+
   return (
     <div className="space-y-5">
       {/* Row 1: Header + Status Filter Tiles */}
@@ -262,9 +346,12 @@ export default function ActionsTab({
                     : 'border-slate-200/80 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:bg-slate-100/70 dark:hover:bg-slate-800'
                 }`}
               >
-                <div className="text-xs text-slate-500 dark:text-slate-400">{tile.label}</div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-slate-500 dark:text-slate-400">{tile.label}</span>
+                  {loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500 shrink-0" />}
+                </div>
                 <div className={`text-2xl font-bold tabular-nums mt-0.5 ${tile.color}`}>
-                  {tile.count}
+                  {loading && actions.length === 0 ? '—' : tile.count}
                 </div>
               </button>
             );
@@ -302,7 +389,11 @@ export default function ActionsTab({
       </Card>
 
       {/* Row 2: Action Proposals List */}
-      {filteredActions.length === 0 ? (
+      {loading ? (
+        <Card>
+          <LoadingState title="Đang tải danh sách kế hoạch hành động..." />
+        </Card>
+      ) : filteredActions.length === 0 ? (
         <Card>
           <EmptyState
             icon={Megaphone}
@@ -403,6 +494,21 @@ export default function ActionsTab({
                         <span>Xem {evIds.length} đánh giá gốc</span>
                       </Button>
                     )}
+
+                    {userRole !== 'cskh' && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => toggleAssetPanel(act.id)}
+                      >
+                        <FileText className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+                        <span>
+                          {assetsOpenIds.has(act.id)
+                            ? 'Ẩn nội dung Marketing'
+                            : 'Tạo nội dung Marketing'}
+                        </span>
+                      </Button>
+                    )}
                   </div>
 
                   {/* Approval Gate Buttons (Owner / Admin only) */}
@@ -457,6 +563,106 @@ export default function ActionsTab({
                     </div>
                   )}
                 </div>
+
+                {/* Stage 3: Ready-to-Use Marketing Assets Drawer */}
+                {assetsOpenIds.has(act.id) && (
+                  <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3 animate-fade-in">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <div className="text-xs font-bold text-purple-700 dark:text-purple-300 flex items-center gap-1.5">
+                        <Megaphone className="w-3.5 h-3.5" />
+                        <span>Nội dung Marketing sẵn dùng (bám sát phản hồi thực tế)</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className={typeMeta.badgeClass}>Kênh: {typeMeta.label}</span>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          disabled={generatingAssetsId === act.id}
+                          onClick={() => handleGenerateAssets(act.id)}
+                        >
+                          {generatingAssetsId === act.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Sparkles className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {generatingAssetsId === act.id
+                              ? 'Đang viết...'
+                              : (assetsMap[act.id] || []).length > 0
+                              ? 'Tạo bộ nội dung mới'
+                              : 'Sinh nội dung ngay'}
+                          </span>
+                        </Button>
+                      </div>
+                    </div>
+
+                    {loadingAssetsId === act.id ? (
+                      <LoadingState compact title="Đang tải các mẫu nội dung đã tạo..." />
+                    ) : (assetsMap[act.id] || []).length === 0 ? (
+                      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/40 text-xs text-slate-500 text-center">
+                        Chưa có nội dung nào. Bấm <strong>Sinh nội dung ngay</strong> để AI soạn sẵn bài đăng, kịch bản video 30s, FAQ và tin nhắn CSKH.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {(assetsMap[act.id] || []).map((asset) => (
+                          <div
+                            key={asset.id}
+                            className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700 space-y-2 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-1.5">
+                                <Badge tone="purple">
+                                  {ASSET_LABELS[asset.asset_type] || asset.asset_type}
+                                </Badge>
+                                <Badge
+                                  tone={
+                                    asset.status === 'PUBLISHED'
+                                      ? 'success'
+                                      : asset.status === 'APPROVED'
+                                      ? 'info'
+                                      : 'neutral'
+                                  }
+                                >
+                                  {asset.status}
+                                </Badge>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <select
+                                  value={asset.status || 'DRAFT'}
+                                  onChange={(e) =>
+                                    handleUpdateAssetStatus(act.id, asset.id, e.target.value)
+                                  }
+                                  className="h-7 px-1.5 text-[11px] rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                                >
+                                  <option value="DRAFT">Nháp</option>
+                                  <option value="APPROVED">Đã duyệt</option>
+                                  <option value="PUBLISHED">Đã đăng</option>
+                                </select>
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(asset.content || '');
+                                    showToast?.('Đã sao chép nội dung vào khay nhớ tạm!', 'success');
+                                  }}
+                                >
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy</span>
+                                </Button>
+                              </div>
+                            </div>
+                            <div className="font-semibold text-slate-900 dark:text-white">
+                              {asset.title}
+                            </div>
+                            <pre className="whitespace-pre-wrap font-sans text-xs text-slate-700 dark:text-slate-200 leading-relaxed bg-white dark:bg-slate-900 p-2.5 rounded-lg border border-slate-200/70 dark:border-slate-800 max-h-48 overflow-y-auto">
+                              {asset.content}
+                            </pre>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Expanded 4-Pillar Detail + Pre/Post Impact Measurement */}
                 {isExpanded && (
@@ -536,7 +742,11 @@ export default function ActionsTab({
                           disabled={loadingImpactId === act.id}
                           onClick={() => handleMeasureImpact(act)}
                         >
-                          <BarChart3 className="w-3.5 h-3.5 text-indigo-600" />
+                          {loadingImpactId === act.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+                          ) : (
+                            <BarChart3 className="w-3.5 h-3.5 text-indigo-600" />
+                          )}
                           <span>
                             {loadingImpactId === act.id
                               ? 'Đang tính...'

@@ -67,8 +67,7 @@ class TestReplyAssistant:
 
     def test_generate_customer_reply_end_to_end(self, tmp_path):
         """Verify generate_customer_reply reads DB and returns compliant draft."""
-        db_file = tmp_path / "test_reply.db"
-        db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+        db = DatabaseManager()
 
         db.upsert_review_and_opinions(
             review_id="r_neg_01",

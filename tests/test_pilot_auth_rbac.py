@@ -21,9 +21,7 @@ def _setup_pilot_app(tmp_path, monkeypatch, env: str = "production"):
     monkeypatch.setenv("ECOMREVIEW_CORS_ORIGINS", "https://pilot.ecomreview.vn")
     monkeypatch.setenv("ECOMREVIEW_TRACE_DIR", str(tmp_path / "traces"))
     monkeypatch.delenv("ECOMREVIEW_API_KEY", raising=False)
-
-    db_file = tmp_path / "pilot_auth.db"
-    db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+    db = DatabaseManager()
     db.create_pilot_shop(slug="shop_alpha", name="Shop Alpha")
     db.create_pilot_shop(slug="shop_beta", name="Shop Beta")
 
@@ -89,7 +87,7 @@ def _setup_pilot_app(tmp_path, monkeypatch, env: str = "production"):
             evidence_review_ids=[f"{slug}_rev_1", f"{slug}_rev_1"],
         )
 
-    app = create_app(db_path=str(db_file))
+    app = create_app()
     return app, db
 
 
@@ -101,18 +99,18 @@ class TestPilotAuthRbacAndIdor:
         monkeypatch.delenv("ECOMREVIEW_JWT_SECRET", raising=False)
         monkeypatch.setenv("ECOMREVIEW_CORS_ORIGINS", "https://pilot.ecomreview.vn")
         with pytest.raises(RuntimeError, match="ECOMREVIEW_JWT_SECRET"):
-            create_app(db_path=str(tmp_path / "fail1.db"))
+            create_app()
 
         monkeypatch.setenv("ECOMREVIEW_JWT_SECRET", "super-strong-pilot-jwt-secret-key-32chars")
         monkeypatch.delenv("ECOMREVIEW_ENCRYPTION_KEY", raising=False)
         monkeypatch.setenv("ECOMREVIEW_CORS_ORIGINS", "https://pilot.ecomreview.vn")
         with pytest.raises(RuntimeError, match="ECOMREVIEW_ENCRYPTION_KEY"):
-            create_app(db_path=str(tmp_path / "fail_enc.db"))
+            create_app()
 
         monkeypatch.setenv("ECOMREVIEW_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii"))
         monkeypatch.setenv("ECOMREVIEW_CORS_ORIGINS", "*")
         with pytest.raises(RuntimeError, match="ECOMREVIEW_CORS_ORIGINS"):
-            create_app(db_path=str(tmp_path / "fail2.db"))
+            create_app()
 
     def test_production_fail_closed_and_cookie_login_flow(self, tmp_path, monkeypatch):
         app, _ = _setup_pilot_app(tmp_path, monkeypatch, env="production")
@@ -243,6 +241,47 @@ class TestPilotAuthRbacAndIdor:
                 json={"slug": "new_shop", "name": "New Shop"},
             ).status_code
             == 403
+        )
+
+        # CSKH can view system capacity & change own password, but cannot ACK alerts
+        assert client_cskh.get("/api/v1/system/capacity?scenario_tag=shop_alpha").status_code == 200
+        did = db.record_alert_dispatch(
+            scenario_tag="shop_alpha",
+            dedup_key="rbac_test_alert",
+            channel="telegram",
+            severity="HIGH",
+            title="Test",
+            payload={"msg": "test"},
+            status="SENT",
+        )
+        assert (
+            client_cskh.patch(
+                f"/api/v1/alerts/history/{did}",
+                json={"status": "ACK"},
+            ).status_code
+            == 403
+        )
+
+        # Admin cannot self-suspend (prevent accidental self-lockout)
+        admin_client = TestClient(app, base_url="https://testserver")
+        admin_client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@ecom.vn", "password": "AdminPass123!"},
+        )
+        admin_me = admin_client.get("/api/v1/auth/me").json()["user"]
+        assert (
+            admin_client.patch(
+                f"/api/v1/users/{admin_me['id']}/status",
+                json={"is_active": False},
+            ).status_code
+            == 400
+        )
+        assert (
+            admin_client.patch(
+                f"/api/v1/team/users/{admin_me['id']}/status",
+                json={"is_active": False},
+            ).status_code
+            == 400
         )
 
 

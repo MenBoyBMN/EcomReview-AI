@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import sqlite3
+import os
 from pathlib import Path
 
 from alembic.config import Config
@@ -28,9 +28,7 @@ def _setup_2b_app(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ECOMREVIEW_TRACE_DIR", str(tmp_path / "traces"))
     monkeypatch.setenv("ECOMREVIEW_QUEUE_DISABLE", "true")
     monkeypatch.delenv("ECOMREVIEW_API_KEY", raising=False)
-
-    db_file = tmp_path / "phase2b.db"
-    db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+    db = DatabaseManager()
     db.create_pilot_shop(slug="shop_sku", name="Shop SKU")
     db.create_pilot_shop(slug="shop_other", name="Shop Other")
     db.upsert_user(
@@ -40,24 +38,29 @@ def _setup_2b_app(tmp_path: Path, monkeypatch):
         role="owner",
         allowed_shops=["shop_sku"],
     )
-    app = create_app(db_path=str(db_file))
+    app = create_app()
     return app, db
 
 
 class TestPhase2BSkuCskhMetrics:
-    def test_alembic_0005_adds_variation_and_anomaly_columns(self, tmp_path, monkeypatch):
-        db_file = tmp_path / "alembic_0005.db"
-        monkeypatch.setenv("ECOMREVIEW_DB_BACKEND", "sqlite")
-        monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
-
+    def test_alembic_0005_adds_variation_and_anomaly_columns(self):
+        pg_url = os.environ["DATABASE_URL"]
+        sa_url = pg_url.replace("postgresql://", "postgresql+psycopg://", 1)
         repo_root = Path(__file__).resolve().parents[1]
         cfg = Config(str(repo_root / "alembic.ini"))
         cfg.set_main_option("script_location", str(repo_root / "alembic"))
-        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file.as_posix()}")
+        cfg.set_main_option("sqlalchemy.url", sa_url)
         command.upgrade(cfg, "head")
 
-        with sqlite3.connect(db_file) as conn:
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(reviews)").fetchall()}
+        db = DatabaseManager()
+        with db.get_connection(read_only=False) as conn:
+            cols = {
+                r["column_name"]
+                for r in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'reviews'"
+                ).fetchall()
+            }
         assert {"variation", "anomaly_flags"}.issubset(cols)
 
     def test_variation_parse_anomaly_flags_and_sku_breakdown_endpoint(self, tmp_path, monkeypatch):

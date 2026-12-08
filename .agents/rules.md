@@ -9,7 +9,7 @@ Tài liệu này là quy tắc hành vi bắt buộc dành cho Antigravity (Gemi
 - **Mục tiêu:** Sửa đúng điểm lỗi hoặc nâng cấp đúng tính năng sản phẩm được yêu cầu; đảm bảo tính ổn định tuyệt đối cho hệ thống đang vận hành (Zero Regression).
 - **Quy tắc bất biến:**
   1. Chỉ can thiệp vào các dòng code, hàm số hoặc file liên quan trực tiếp đến yêu cầu công việc.
-  2. Tuyệt đối **không** tự ý đổi tên biến, thay đổi chữ ký hàm (function signature), đổi cấu trúc JSON trả về của 15 REST API endpoints hoặc refactor các đoạn code lân cận nếu không được yêu cầu.
+  2. Tuyệt đối **không** tự ý đổi tên biến, thay đổi chữ ký hàm (function signature), đổi cấu trúc JSON trả về của các REST API endpoints hoặc refactor các đoạn code lân cận nếu không được yêu cầu.
   3. Tuyệt đối **không** tự ý cài thêm thư viện phụ thuộc mới (`pip install` / `npm install`) khi chưa kiểm tra `requirements.txt` / `package.json` và chưa có sự đồng thuận của người dùng.
   4. Sử dụng công cụ `edit_file` với đoạn `Target` chuẩn xác từng ký tự, giữ nguyên khoảng trắng và mức thụt dòng (indentation). Tránh ghi đè (`write_file`) toàn bộ file mã nguồn lớn.
 

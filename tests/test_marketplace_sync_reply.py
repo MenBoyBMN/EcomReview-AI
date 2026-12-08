@@ -28,9 +28,7 @@ def _setup_sync_app(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("SHOPEE_PARTNER_ID", "100888")
     monkeypatch.setenv("SHOPEE_PARTNER_KEY", "shopee_partner_secret_key")
     monkeypatch.delenv("ECOMREVIEW_API_KEY", raising=False)
-
-    db_file = tmp_path / "sync_reply.db"
-    db = DatabaseManager(db_path=str(db_file), db_backend="sqlite")
+    db = DatabaseManager()
     db.create_pilot_shop(
         slug="shop_sync",
         name="Shop Sync Test",
@@ -47,8 +45,8 @@ def _setup_sync_app(tmp_path: Path, monkeypatch):
         role="owner",
         allowed_shops=["shop_sync"],
     )
-    app = create_app(db_path=str(db_file))
-    return app, db, db_file
+    app = create_app()
+    return app, db, tmp_path / "dummy.db"
 
 
 class TestMarketplaceSyncAndPushReply:
@@ -129,9 +127,7 @@ class TestMarketplaceSyncAndPushReply:
         assert len(tg_calls) == 1  # 1-star review triggered Telegram alert
 
         # Verify connection last_synced_at updated -> scheduler skips immediately
-        skipped_runs = run_scheduled_marketplace_sync(
-            analyzer_method="b1_rule", db_path=str(db_file)
-        )
+        skipped_runs = run_scheduled_marketplace_sync(analyzer_method="b1_rule")
         assert skipped_runs == []
 
         # Backdate last_synced_at beyond sync_interval_minutes -> scheduler triggers job
@@ -145,7 +141,7 @@ class TestMarketplaceSyncAndPushReply:
             sync_interval_minutes=15,
         )
         db.record_marketplace_sync_result("shop_sync", "shopee", "OK", synced_at=old_sync)
-        due_runs = run_scheduled_marketplace_sync(analyzer_method="b1_rule", db_path=str(db_file))
+        due_runs = run_scheduled_marketplace_sync(analyzer_method="b1_rule")
         assert len(due_runs) == 1
         assert due_runs[0]["scenario_tag"] == "shop_sync"
 

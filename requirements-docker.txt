@@ -16,4 +16,5 @@ rq>=1.16.0
 alembic>=1.13.0
 sqlalchemy>=2.0.0
 cryptography>=42.0.0
+segno>=1.6.0
 # CreBy: MenBoyBMN

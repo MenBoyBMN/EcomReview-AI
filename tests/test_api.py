@@ -10,8 +10,7 @@ class TestEcomReviewAPI:
 
     def test_full_15_endpoints_lifecycle(self, tmp_path, monkeypatch):
         monkeypatch.setenv("ECOMREVIEW_TRACE_DIR", str(tmp_path / "traces"))
-        db_file = tmp_path / "test_api.db"
-        app = create_app(db_path=str(db_file))
+        app = create_app()
         client = TestClient(app)
 
         # 1. GET /api/v1/health
@@ -162,8 +161,7 @@ class TestEcomReviewAPI:
     def test_async_analysis_mode_returns_202(self, tmp_path, monkeypatch):
         """Verify analyze/run with async_mode=True returns HTTP 202."""
         monkeypatch.setenv("ECOMREVIEW_TRACE_DIR", str(tmp_path / "traces"))
-        db_file = tmp_path / "test_async.db"
-        app = create_app(db_path=str(db_file))
+        app = create_app()
         client = TestClient(app)
 
         r = client.post(
@@ -178,8 +176,7 @@ class TestEcomReviewAPI:
     def test_api_key_authentication_enforcement(self, tmp_path, monkeypatch):
         """Verify 401 when API key is set and missing/wrong, 200 when valid."""
         monkeypatch.setenv("ECOMREVIEW_API_KEY", "secret_token_123")
-        db_file = tmp_path / "test_auth.db"
-        app = create_app(db_path=str(db_file))
+        app = create_app()
         client = TestClient(app)
 
         # Health is public
@@ -202,8 +199,7 @@ class TestEcomReviewAPI:
         import openpyxl
 
         monkeypatch.setenv("ECOMREVIEW_TRACE_DIR", str(tmp_path / "traces"))
-        db_file = tmp_path / "test_upload_file.db"
-        app = create_app(db_path=str(db_file))
+        app = create_app()
         client = TestClient(app)
 
         # 1. CSV upload with Vietnamese headers, BOM, PII, and 1 bad row
@@ -291,7 +287,7 @@ class TestEcomReviewAPI:
         # Stored violating draft must ALSO be blocked when reply_text is omitted
         from ecomreview.db.database import DatabaseManager
 
-        db_direct = DatabaseManager(db_path=str(db_file))
+        db_direct = DatabaseManager()
         bad_id = db_direct.insert_review_reply(
             review_id="csv_002",
             scenario_tag="file_scen",
@@ -332,6 +328,57 @@ class TestEcomReviewAPI:
         assert by_id["csv_001"]["latest_reply"]["status"] == "SENT"
         assert by_id["csv_001"]["latest_reply"]["sent_at"] is not None
         assert "[PHONE]" in by_id["csv_001"]["text_raw"]
+
+    def test_upload_defaults_do_not_leak_raincoat_demo(self, tmp_path, monkeypatch):
+        """Ensure omitted shop/product defaults fall back to scenario_tag and empty product."""
+        monkeypatch.setenv("ECOMREVIEW_TRACE_DIR", str(tmp_path / "traces"))
+        app = create_app()
+        client = TestClient(app)
+
+        # 1. File upload without shop/product form fields or CSV columns
+        csv_content = ("review_id,rating,text\nrev_file_1,5,San pham rat tot\n").encode("utf-8")
+        r_file = client.post(
+            "/api/v1/reviews/upload-file",
+            data={"scenario_tag": "ch_o_em", "analyzer_method": "b1_rule"},
+            files={"file": ("clean.csv", csv_content, "text/csv")},
+        )
+        assert r_file.status_code == 200
+        assert r_file.json()["inserted_count"] == 1
+
+        # 2. Single/JSON upload without shop/product fields
+        r_json = client.post(
+            "/api/v1/reviews/upload",
+            json={
+                "scenario_tag": "ch_o_em",
+                "analyzer_method": "b1_rule",
+                "reviews": [
+                    {
+                        "review_id": "rev_json_1",
+                        "platform": "shopee",
+                        "rating": 4,
+                        "text": "Dong goi can than",
+                    }
+                ],
+            },
+        )
+        assert r_json.status_code == 200
+        assert r_json.json()["inserted_count"] == 1
+
+        from ecomreview.db.database import DatabaseManager
+
+        db_direct = DatabaseManager()
+        with db_direct.get_connection(read_only=True) as conn:
+            rows = conn.execute(
+                "SELECT review_id, shop, product FROM reviews WHERE scenario_tag = ?",
+                ("ch_o_em",),
+            ).fetchall()
+        by_id = {r["review_id"]: dict(r) for r in rows}
+        assert set(by_id.keys()) == {"rev_file_1", "rev_json_1"}
+        for rid in ("rev_file_1", "rev_json_1"):
+            assert by_id[rid]["shop"] == "ch_o_em"
+            assert by_id[rid]["product"] == ""
+            assert by_id[rid]["shop"] not in ("shop_aomua", "shop_a")
+            assert by_id[rid]["product"] != "ao_mua_da_ca"
 
 
 # CreBy: MenBoyBMN

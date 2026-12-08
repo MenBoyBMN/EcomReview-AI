@@ -10,6 +10,10 @@
   .badge-tiktok {
     @apply inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-900 text-cyan-300 border border-slate-700 dark:bg-slate-800 dark:text-cyan-300 dark:border-cyan-800/60;
   }
+
+  .badge-facebook {
+    @apply inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-50 text-[#1877F2] border border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800/60;
+  }
 }
 
 /* Custom sleek scrollbars */

@@ -7,23 +7,34 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ecomreview.connectors.base import BasePlatformConnector
+from ecomreview.connectors.facebook import FacebookPageConnector
 from ecomreview.connectors.shopee import ShopeeConnector
 from ecomreview.connectors.tiktok import TikTokShopConnector
 from ecomreview.db.database import DatabaseManager
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_PLATFORMS: tuple[str, ...] = ("shopee", "tiktok")
+OAUTH_PLATFORMS: tuple[str, ...] = ("shopee", "tiktok")
+SUPPORTED_PLATFORMS: tuple[str, ...] = (
+    "shopee",
+    "tiktok",
+    "facebook",
+)
 
 
 def get_connector_class(platform: str) -> type[BasePlatformConnector]:
-    """Resolve connector class for a supported marketplace platform."""
+    """Resolve connector class for a supported channel platform."""
     norm = (platform or "").strip().lower()
     if norm == "shopee":
         return ShopeeConnector
     if norm == "tiktok":
         return TikTokShopConnector
-    raise ValueError(f"Unsupported marketplace platform '{platform}'. Choose from shopee/tiktok.")
+    if norm == "facebook":
+        return FacebookPageConnector
+    raise ValueError(
+        f"Unsupported connector platform '{platform}'. "
+        f"Choose from {', '.join(SUPPORTED_PLATFORMS)}."
+    )
 
 
 def build_connector_from_connection(conn: dict[str, Any]) -> BasePlatformConnector:

@@ -1,0 +1,171 @@
+# Domain Playbook: Bán lẻ tổng hợp & Cửa hàng địa phương
+domain: "retail_sme_vn"
+industry: "retail"
+display_name: "Bán lẻ tổng hợp & Cửa hàng địa phương"
+version: "1.0.0"
+
+aspect_labels:
+  WATERPROOF: "Bảo quản hàng hóa & Hạn sử dụng"
+  MATERIAL_DURABILITY: "Chất lượng sản phẩm & Nguồn gốc"
+  FIT_SIZE: "Chủng loại / Kích cỡ & Tồn kho"
+  COMFORT_USABILITY: "Trải nghiệm mua sắm & Thanh toán"
+  PRICE_VALUE: "Giá bán & Chương trình ưu đãi"
+  PACKAGING_SHIPPING: "Đóng gói & Giao hàng tận nơi"
+  CUSTOMER_SERVICE: "Tư vấn bán hàng & Đổi trả"
+  ACCESSIBILITY_DESIGN: "Trưng bày cửa hàng & Mẫu mã"
+
+aspect_descriptions:
+  WATERPROOF: "Độ nguyên vẹn bao bì, không ẩm mốc, rò rỉ, hạn sử dụng còn dài."
+  MATERIAL_DURABILITY: "Chất lượng sản phẩm thực tế, độ bền, hàng chính hãng rõ nguồn gốc xuất xứ."
+  FIT_SIZE: "Đủ size, đủ mẫu mã, đúng phân loại khách đặt, tình trạng còn/hết hàng."
+  COMFORT_USABILITY: "Sự thuận tiện khi tìm hàng, thanh toán nhanh, đặt hàng online/tại quầy dễ dàng."
+  PRICE_VALUE: "Giá cả cạnh tranh, ưu đãi thành viên, khuyến mãi có hấp dẫn không."
+  PACKAGING_SHIPPING: "Tốc độ giao hàng nội thành/liên tỉnh, đóng gói cẩn thận, không móp méo."
+  CUSTOMER_SERVICE: "Thái độ nhân viên bán hàng, tư vấn qua Zalo/Facebook/tại quầy và chính sách đổi trả."
+  ACCESSIBILITY_DESIGN: "Cách trưng bày gọn gàng, hình ảnh sản phẩm sát thực tế, tính thẩm mỹ."
+
+aspect_keywords:
+  WATERPROOF: ["ẩm", "mốc", "rò", "chảy", "hạn", "date", "kín", "ngấm"]
+  MATERIAL_DURABILITY: ["chất lượng", "bền", "hỏng", "lỗi", "chính hãng", "hàng giả", "dởm", "tốt", "chắc"]
+  FIT_SIZE: ["size", "loại", "mẫu", "hết hàng", "thiếu", "đủ", "kích thước", "phân loại"]
+  COMFORT_USABILITY: ["thanh toán", "chờ", "tiện", "dễ", "tìm", "nhanh", "chậm", "quầy"]
+  PRICE_VALUE: ["giá", "đắt", "rẻ", "khuyến mãi", "giảm giá", "đáng", "tiền"]
+  PACKAGING_SHIPPING: ["giao", "ship", "đóng gói", "túi", "hộp", "móp", "vỡ", "vận chuyển"]
+  CUSTOMER_SERVICE: ["nhân viên", "tư vấn", "bán hàng", "đổi trả", "bảo hành", "thái độ", "cskh", "hỗ trợ"]
+  ACCESSIBILITY_DESIGN: ["trưng bày", "gọn", "đẹp", "màu", "mẫu mã", "hình ảnh", "cửa hàng"]
+
+guardrails:
+  overclaim_keywords:
+    - "rẻ nhất thị trường 100%"
+    - "bền vĩnh viễn"
+    - "không bao giờ lỗi"
+    - "bảo hành trọn đời"
+  prohibited_policy_keywords:
+    - "tặng tiền đổi 5 sao"
+    - "hoàn tiền nếu đánh giá 5 sao"
+    - "xóa đánh giá 1 sao"
+    - "mua hộ đánh giá ảo"
+    - "chuyển khoản ngoài sàn"
+    - "zalo cá nhân để nhận hoàn tiền"
+  deadline_keywords:
+    - "giờ"
+    - "ngày"
+    - "tuần"
+    - "24h"
+    - "48h"
+    - "72h"
+    - "ngay"
+    - "trong vòng"
+
+playbook_rules:
+  - rule_id: "RT_01"
+    aspect: "MATERIAL_DURABILITY"
+    trigger: "TOP_PAIN"
+    action_type: "PRODUCT_FIX"
+    is_marketing: false
+    title: "Kiểm tra nguồn hàng nhập và rà soát tem mác, hạn dùng trước khi lên kệ"
+    what_to_do: "Kiểm định chất lượng từng lô nhập từ nhà cung cấp, loại bỏ sản phẩm móp méo hoặc cận hạn khỏi quầy trưng bày."
+    how_and_when: "Hoàn tất rà soát tồn kho và chất lượng hàng trong vòng 48h."
+    success_metric: "Giảm tỷ lệ hàng lỗi hoặc khiếu nại chất lượng xuống dưới 3% trong 14 ngày."
+    effort: "MEDIUM"
+    impact: "HIGH"
+
+  - rule_id: "RT_02"
+    aspect: "PACKAGING_SHIPPING"
+    trigger: "TOP_PAIN"
+    action_type: "OPS"
+    is_marketing: false
+    title: "Chuẩn hóa quy trình đóng gói giao tận nơi và đối soát đủ món trước khi xuất"
+    what_to_do: "Bọc lót chống sốc với hàng dễ vỡ, chụp ảnh kiện hàng trước khi giao shipper và kiểm chéo hóa đơn."
+    how_and_when: "Áp dụng tại quầy đóng gói cửa hàng trong vòng 24h."
+    success_metric: "Giảm khiếu nại giao sai/móp hàng xuống dưới 2% trong 14 ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+  - rule_id: "RT_03"
+    aspect: "CUSTOMER_SERVICE"
+    trigger: "TOP_PAIN"
+    action_type: "CUSTOMER_CARE"
+    is_marketing: true
+    title: "Cam kết phản hồi tin nhắn tư vấn trong 15 phút và đổi trả linh hoạt 7 ngày"
+    what_to_do: "Phân công trực tin nhắn Facebook/Zalo/Google Maps theo ca và xử lý đổi trả nhanh gọn cho khách mua tại quầy lẫn online."
+    how_and_when: "Thiết lập lịch trực CSKH và quy trình đổi trả mới trong vòng 24h."
+    success_metric: "Đạt 100% phản hồi tin nhắn và đánh giá tiêu cực trong ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+  - rule_id: "RT_04"
+    aspect: "COMFORT_USABILITY"
+    trigger: "TOP_PAIN"
+    action_type: "OPS"
+    is_marketing: false
+    title: "Tối ưu tốc độ thanh toán tại quầy và thêm quét mã QR chuyển khoản nhanh"
+    what_to_do: "Chuẩn bị sẵn mã QR thanh toán và phân luồng đóng gói riêng cho đơn đặt trước để giảm ùn ứ giờ cao điểm."
+    how_and_when: "Triển khai sắp xếp lại quầy thu ngân trong vòng 48h."
+    success_metric: "Giảm thời gian chờ thanh toán xuống dưới 3 phút/khách trong 14 ngày."
+    effort: "LOW"
+    impact: "MEDIUM"
+
+  - rule_id: "RT_05"
+    aspect: "PRICE_VALUE"
+    trigger: "STRENGTH"
+    action_type: "CONTENT"
+    is_marketing: true
+    title: "Truyền thông ưu điểm giá tốt kèm phản hồi thật của khách hàng địa phương"
+    what_to_do: "Đăng tải bài viết tổng hợp các sản phẩm giá tốt bán chạy kèm đánh giá tích cực đã ẩn danh lên Fanpage/Zalo OA để hút khách khu vực lân cận."
+    how_and_when: "Thiết kế và đăng bài truyền thông trong vòng 48h."
+    success_metric: "Tăng lượt khách nhắn tin hỏi mua hoặc ghé cửa hàng thêm 15% trong 14 ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+  - rule_id: "RT_06"
+    aspect: "FIT_SIZE"
+    trigger: "TOP_PAIN"
+    action_type: "LISTING_UPDATE"
+    is_marketing: true
+    title: "Cập nhật trạng thái còn/hết hàng theo thời gian thực trên bài đăng và danh mục"
+    what_to_do: "Ghi chú rõ các phân loại/kích cỡ còn hàng tại cửa hàng để khách không mất công hỏi hoặc đến nơi bị hết mẫu."
+    how_and_when: "Cập nhật danh mục hàng tồn và bài ghim trong vòng 24h."
+    success_metric: "Giảm 40% phản hồi khách phàn nàn hết hàng/thiếu mẫu trong 14 ngày."
+    effort: "LOW"
+    impact: "MEDIUM"
+
+  - rule_id: "RT_07"
+    aspect: "ACCESSIBILITY_DESIGN"
+    trigger: "TOP_PAIN"
+    action_type: "CONTENT"
+    is_marketing: true
+    title: "Chụp ảnh thật sản phẩm dưới ánh sáng tự nhiên và gắn bảng giá rõ trên kệ"
+    what_to_do: "Bổ sung ảnh thực tế so sánh kích thước và sắp xếp kệ trưng bày theo nhóm nhu cầu rõ ràng."
+    how_and_when: "Hoàn thiện bộ ảnh thật và sắp xếp lại kệ trưng bày trong vòng 48h."
+    success_metric: "Tăng tỷ lệ hài lòng về hình ảnh sát thực tế lên trên 92% trong 14 ngày."
+    effort: "LOW"
+    impact: "MEDIUM"
+
+  - rule_id: "RT_08"
+    aspect: "WATERPROOF"
+    trigger: "TOP_PAIN"
+    action_type: "OPS"
+    is_marketing: false
+    title: "Kiểm soát nhiệt độ, độ ẩm kho và xoay vòng hàng theo nguyên tắc FIFO"
+    what_to_do: "Kiểm tra điều kiện bảo quản kệ kho tránh ẩm mốc, rò rỉ và ưu tiên xuất hàng nhập trước để đảm bảo hạn dùng mới nhất."
+    how_and_when: "Thiết lập kiểm kê bảo quản kho định kỳ trong vòng 24h."
+    success_metric: "Đạt 0 khiếu nại về hàng ẩm mốc hoặc gần hết hạn trong 30 ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+reply_templates:
+  greeting: "Dạ Cửa hàng xin chân thành cảm ơn Quý khách đã tin tưởng mua sắm và gửi phản hồi."
+  aspect_handlers:
+    WATERPROOF: "Về tình trạng bảo quản bao bì hoặc hạn sử dụng sản phẩm, Cửa hàng xin lỗi vì sơ suất kiểm kê và sẵn sàng đổi mới ngay cho Quý khách."
+    MATERIAL_DURABILITY: "Về chất lượng sản phẩm thực tế, Cửa hàng rất tiếc nếu món hàng chưa đạt kỳ vọng và luôn hỗ trợ bảo hành đổi trả 1-1 nhanh chóng ạ."
+    FIT_SIZE: "Về chủng loại, kích cỡ và tình trạng còn hàng, Cửa hàng xin ghi nhận góp ý để cập nhật tồn kho sát hơn và giữ đúng mẫu cho Quý khách."
+    COMFORT_USABILITY: "Về trải nghiệm mua sắm và tốc độ thanh toán tại cửa hàng, Cửa hàng xin tiếp thu để phục vụ nhanh gọn và thuận tiện hơn nữa."
+    PRICE_VALUE: "Cửa hàng luôn cố gắng giữ mức giá bình ổn kèm nhiều chương trình ưu đãi thành viên để mang lại giá trị tốt nhất cho Quý khách."
+    PACKAGING_SHIPPING: "Về khâu đóng gói và giao hàng tận nơi, Cửa hàng thành thật xin lỗi nếu kiện hàng bị ảnh hưởng khi vận chuyển và xin hỗ trợ kiểm tra đổi ngay."
+    CUSTOMER_SERVICE: "Về thái độ tư vấn và hỗ trợ đổi trả của nhân viên, Cửa hàng xin lỗi vì sự chậm trễ và cam kết chăm sóc Quý khách tận tâm hơn."
+    ACCESSIBILITY_DESIGN: "Về cách trưng bày cửa hàng và hình ảnh mẫu mã, Cửa hàng cảm ơn góp ý quý báu của Quý khách để sắp xếp gọn đẹp và rõ ràng hơn."
+    GENERAL: "Cửa hàng đã ghi nhận phản hồi của Quý khách và luôn sẵn sàng hỗ trợ tận tâm qua kênh CSKH chính thức trong vòng 24h ạ."
+  closing: "Chúc Quý khách luôn thật nhiều niềm vui và hài lòng khi mua sắm cùng Cửa hàng!"
+
+# CreBy: MenBoyBMN

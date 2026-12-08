@@ -19,6 +19,7 @@ from ecomreview.agent.tools_aggregator import (
     get_platform_comparison,
     wilson_ci_pct,
 )
+from ecomreview.channels import get_channel_label, normalize_channel
 from ecomreview.db.database import DatabaseManager
 from ecomreview.security import scrub_pii
 
@@ -66,6 +67,7 @@ def build_excel_report(
                 """
                 SELECT
                     COUNT(*) AS total,
+                    COUNT(rating) AS rated_total,
                     AVG(rating) AS avg_rating,
                     SUM(CASE WHEN overall_sentiment = 'positive' THEN 1 ELSE 0 END) AS pos,
                     SUM(CASE WHEN overall_sentiment = 'negative' THEN 1 ELSE 0 END) AS neg,
@@ -75,6 +77,15 @@ def build_excel_report(
                 """,
                 (scenario_tag,),
             ).fetchone()
+            plat_rows = conn.execute(
+                """
+                SELECT LOWER(COALESCE(NULLIF(platform, ''), 'other')) AS plat, COUNT(*) AS cnt
+                FROM reviews WHERE scenario_tag = ?
+                GROUP BY LOWER(COALESCE(NULLIF(platform, ''), 'other'))
+                ORDER BY cnt DESC, plat ASC
+                """,
+                (scenario_tag,),
+            ).fetchall()
             in_rows = conn.execute(
                 "SELECT * FROM insights WHERE scenario_tag = ? AND COALESCE(is_archived, 0) = 0 "
                 "ORDER BY id ASC",
@@ -99,15 +110,26 @@ def build_excel_report(
         ws1 = wb.create_sheet(title="Tổng quan KPI")
 
         total_revs = int(kpi_row["total"] or 0)
+        rated_revs = int(kpi_row["rated_total"] or 0)
         pos_revs = int(kpi_row["pos"] or 0)
         neg_revs = int(kpi_row["neg"] or 0)
-        avg_rating = round(float(kpi_row["avg_rating"] or 0.0), 2)
+        avg_rating: float | str = (
+            round(float(kpi_row["avg_rating"]), 2)
+            if rated_revs > 0 and kpi_row["avg_rating"] is not None
+            else "N/A"
+        )
         neg_rate = round((neg_revs / total_revs) * 100.0, 1) if total_revs else 0.0
         ci_low, ci_high = wilson_ci_pct(neg_revs, total_revs)
 
         ws1.append(["Chỉ Số KPI", "Giá Trị", "Đơn Vị / Diễn Giải"])
         ws1.append(["Tổng số đánh giá phân tích", total_revs, "Đánh giá"])
-        ws1.append(["Điểm đánh giá trung bình", avg_rating, "sao (1 - 5)"])
+        ws1.append(
+            [
+                "Điểm đánh giá trung bình",
+                avg_rating,
+                f"sao (trên {rated_revs} đánh giá có sao)" if rated_revs else "Không có số sao",
+            ]
+        )
         ws1.append(
             [
                 "Số lượng phản hồi hài lòng (Positive)",
@@ -123,8 +145,17 @@ def build_excel_report(
                 "Mức độ tin cậy thống kê",
             ]
         )
-        ws1.append(["Đánh giá trên Shopee", int(kpi_row["shopee"] or 0), "Đánh giá"])
-        ws1.append(["Đánh giá trên TikTok Shop", int(kpi_row["tiktok"] or 0), "Đánh giá"])
+        seen_ch_rows: set[str] = set()
+        for pr in plat_rows:
+            p_code = normalize_channel(str(pr["plat"]), default="other")
+            seen_ch_rows.add(p_code)
+            ws1.append(
+                [f"Phản hồi từ {get_channel_label(p_code)}", int(pr["cnt"] or 0), "Phản hồi"]
+            )
+        if "shopee" not in seen_ch_rows:
+            ws1.append(["Đánh giá trên Shopee", int(kpi_row["shopee"] or 0), "Đánh giá"])
+        if "tiktok" not in seen_ch_rows:
+            ws1.append(["Đánh giá trên TikTok Shop", int(kpi_row["tiktok"] or 0), "Đánh giá"])
 
         # Sheet 2: 8 Khía cạnh
         ws2 = wb.create_sheet(title="Đánh giá 8 Khía cạnh")
@@ -263,32 +294,38 @@ def build_excel_report(
                 ]
             )
 
-        # Sheet 6: So sánh Sàn TMĐT
-        ws6 = wb.create_sheet(title="So sánh Sàn TMĐT")
+        # Sheet 6: So sánh Kênh bán hàng
+        ws6 = wb.create_sheet(title="So sánh Kênh")
+        plat_comp = get_platform_comparison(scenario_tag=scenario_tag, min_n=1, db=db_mgr)
+        ch_a_hdr = str(plat_comp[0].get("channel_a_label") or "Kênh A") if plat_comp else "Shopee"
+        ch_b_hdr = str(plat_comp[0].get("channel_b_label") or "Kênh B") if plat_comp else "TikTok"
         ws6.append(
             [
                 "Khía Cạnh",
-                "Shopee Neg (%)",
-                "Shopee Cỡ Mẫu",
-                "TikTok Neg (%)",
-                "TikTok Cỡ Mẫu",
+                f"{ch_a_hdr} Neg (%)",
+                f"{ch_a_hdr} Cỡ Mẫu",
+                f"{ch_b_hdr} Neg (%)",
+                f"{ch_b_hdr} Cỡ Mẫu",
                 "Chênh Lệch (pp)",
-                "Sàn Cao Hơn",
+                "Kênh Cao Hơn",
                 "P-Value",
                 "Ý Nghĩa Thống Kê (p<0.05)",
             ]
         )
-        plat_comp = get_platform_comparison(scenario_tag=scenario_tag, min_n=1, db=db_mgr)
         for p in plat_comp:
             ws6.append(
                 [
                     _safe_cell(p["aspect"]),
-                    p["shopee_neg_pct"],
-                    p["shopee_total"],
-                    p["tiktok_neg_pct"],
-                    p["tiktok_total"],
+                    p.get("channel_a_neg_pct", p["shopee_neg_pct"]),
+                    p.get("channel_a_total", p["shopee_total"]),
+                    p.get("channel_b_neg_pct", p["tiktok_neg_pct"]),
+                    p.get("channel_b_total", p["tiktok_total"]),
                     p["gap_pct"],
-                    _safe_cell(p["higher_platform"]),
+                    _safe_cell(
+                        get_channel_label(p["higher_platform"])
+                        if p["higher_platform"] not in {"", "equal"}
+                        else p["higher_platform"]
+                    ),
                     p["p_value"],
                     "CÓ" if p["significant"] else "KHÔNG",
                 ]
@@ -324,6 +361,7 @@ def build_html_report(
             """
             SELECT
                 COUNT(*) AS total,
+                COUNT(rating) AS rated_total,
                 AVG(rating) AS avg_rating,
                 SUM(CASE WHEN overall_sentiment = 'positive' THEN 1 ELSE 0 END) AS pos,
                 SUM(CASE WHEN overall_sentiment = 'negative' THEN 1 ELSE 0 END) AS neg
@@ -346,9 +384,14 @@ def build_html_report(
         return html.escape(str(val if val is not None else ""), quote=True)
 
     tot = int(kpi_row["total"] or 0)
+    rated_tot = int(kpi_row["rated_total"] or 0)
     pos = int(kpi_row["pos"] or 0)
     neg = int(kpi_row["neg"] or 0)
-    avg_r = round(float(kpi_row["avg_rating"] or 0.0), 2)
+    avg_r_display = (
+        f"{round(float(kpi_row['avg_rating']), 2)} ⭐"
+        if rated_tot > 0 and kpi_row["avg_rating"] is not None
+        else "N/A (không sao)"
+    )
     ci_low, ci_high = wilson_ci_pct(neg, tot)
 
     insights_html = "".join(
@@ -418,13 +461,13 @@ def build_html_report(
     🖨️ In ra PDF / Máy In
   </button>
 </div>
-<h1>🌧️ Báo Cáo Phân Tích & Kế Hoạch Hành Động — EcomReview AI</h1>
+<h1>📊 Báo Cáo Phân Tích & Kế Hoạch Hành Động — EcomReview AI</h1>
 <p><b>Kịch bản:</b> <code>{safe_scen}</code> | <b>Hệ thống:</b> EcomReview AI v1.1</p>
 
 <h2>1. Tổng Quan Chỉ Số Hiệu Năng Cốt Lõi (Executive KPIs)</h2>
 <div class="kpi-container">
   <div class="kpi-card"><div class="kpi-num">{tot}</div>Tổng số đánh giá</div>
-  <div class="kpi-card"><div class="kpi-num">{avg_r} ⭐</div>Điểm trung bình</div>
+  <div class="kpi-card"><div class="kpi-num">{avg_r_display}</div>Điểm trung bình</div>
   <div class="kpi-card"><div class="kpi-num" style="color: #16a34a;">{pos}</div>Hài lòng</div>
   <div class="kpi-card">
     <div class="kpi-num" style="color: #dc2626;">{neg} ({neg_p}%)</div>
@@ -492,28 +535,50 @@ def build_weekly_digest(
             """
             SELECT
                 COUNT(*) AS total,
+                COUNT(rating) AS rated_total,
                 AVG(rating) AS avg_rating,
                 SUM(CASE WHEN overall_sentiment = 'negative' THEN 1 ELSE 0 END) AS neg,
                 SUM(CASE WHEN platform = 'shopee' THEN 1 ELSE 0 END) AS shopee,
                 SUM(CASE WHEN platform = 'tiktok' THEN 1 ELSE 0 END) AS tiktok,
-                SUM(CASE WHEN rating <= 3 THEN 1 ELSE 0 END) AS low_star_total
+                SUM(
+                    CASE WHEN rating <= 3
+                         OR (rating IS NULL AND LOWER(COALESCE(overall_sentiment, '')) = 'negative')
+                    THEN 1 ELSE 0 END
+                ) AS low_star_total
             FROM reviews WHERE scenario_tag = ?
             """,
             (scenario_tag,),
         ).fetchone()
+        plat_rows = conn.execute(
+            """
+            SELECT LOWER(COALESCE(NULLIF(platform, ''), 'other')) AS plat, COUNT(*) AS cnt
+            FROM reviews WHERE scenario_tag = ?
+            GROUP BY LOWER(COALESCE(NULLIF(platform, ''), 'other'))
+            ORDER BY cnt DESC, plat ASC
+            """,
+            (scenario_tag,),
+        ).fetchall()
         sla_row = conn.execute(
             """
             SELECT COUNT(DISTINCT r.review_id) AS low_star_sent
             FROM reviews r
             JOIN review_replies rr
               ON r.review_id = rr.review_id AND r.scenario_tag = rr.scenario_tag
-            WHERE r.scenario_tag = ? AND r.rating <= 3 AND rr.status = 'SENT'
+            WHERE r.scenario_tag = ?
+              AND (r.rating <= 3
+                   OR (r.rating IS NULL AND LOWER(COALESCE(r.overall_sentiment, '')) = 'negative'))
+              AND rr.status = 'SENT'
             """,
             (scenario_tag,),
         ).fetchone()
 
     total_revs = int(kpi_row["total"] or 0)
-    avg_rating = round(float(kpi_row["avg_rating"] or 0.0), 2)
+    rated_revs = int(kpi_row["rated_total"] or 0)
+    avg_rating: float | None = (
+        round(float(kpi_row["avg_rating"]), 2)
+        if rated_revs > 0 and kpi_row["avg_rating"] is not None
+        else None
+    )
     neg_revs = int(kpi_row["neg"] or 0)
     neg_rate = round((neg_revs / total_revs) * 100.0, 1) if total_revs else 0.0
     ci_low, ci_high = wilson_ci_pct(neg_revs, total_revs)
@@ -528,15 +593,26 @@ def build_weekly_digest(
     top_pains = [s for s in aspect_stats if s.get("neg_count", 0) > 0][:3]
     alerts = detect_trend_alerts(scenario_tag=scenario_tag, min_n=5, as_of=as_of, db=db_mgr)
 
+    channel_counts: dict[str, int] = {}
+    for pr in plat_rows:
+        pc = normalize_channel(str(pr["plat"]), default="other")
+        channel_counts[pc] = channel_counts.get(pc, 0) + int(pr["cnt"] or 0)
+
+    if channel_counts:
+        ch_breakdown = ", ".join(f"{get_channel_label(k)}: {v}" for k, v in channel_counts.items())
+    else:
+        ch_breakdown = f"Shopee: {shopee_cnt}, TikTok: {tiktok_cnt}"
+
+    avg_str = f"{avg_rating} sao" if avg_rating is not None else "Không kèm sao"
     lines = [
         f"Báo cáo tuần {week_key} — {scrub_pii(shop_name)} ({scenario_tag})",
-        f"• Tổng đánh giá: {total_revs} (Shopee: {shopee_cnt}, TikTok: {tiktok_cnt})",
+        f"• Tổng phản hồi: {total_revs} ({ch_breakdown})",
         (
-            f"• Điểm TB: {avg_rating} sao | "
+            f"• Điểm TB: {avg_str} | "
             f"Tiêu cực: {neg_revs} ({neg_rate}%, Wilson CI [{ci_low}%-{ci_high}%])"
         ),
         (
-            f"• Tiến độ CSKH (<=3 sao): đã gửi {low_star_sent}/{low_star_total} "
+            f"• Tiến độ CSKH (cần xử lý): đã gửi {low_star_sent}/{low_star_total} "
             f"({sla_pct}%), tồn đọng {pending_cskh}"
         ),
     ]
@@ -544,7 +620,7 @@ def build_weekly_digest(
         "total_revs": total_revs,
         "shopee_cnt": shopee_cnt,
         "tiktok_cnt": tiktok_cnt,
-        "avg_rating": avg_rating,
+        "avg_rating": avg_rating if avg_rating is not None else 0.0,
         "neg_revs": neg_revs,
         "neg_rate": neg_rate,
         "ci_low": ci_low,
@@ -557,6 +633,8 @@ def build_weekly_digest(
         "week_year": iso_cal.year,
         "week_num": iso_cal.week,
     }
+    for ch_k, ch_v in channel_counts.items():
+        num_bank[f"ch_{ch_k}"] = ch_v
     if top_pains:
         pain_parts = []
         for idx, tp in enumerate(top_pains, start=1):

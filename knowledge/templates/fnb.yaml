@@ -1,0 +1,171 @@
+# Domain Playbook: F&B — Nhà hàng, Quán ăn & Đồ uống
+domain: "fnb_sme_vn"
+industry: "fnb"
+display_name: "F&B — Nhà hàng, Quán ăn & Đồ uống"
+version: "1.0.0"
+
+aspect_labels:
+  WATERPROOF: "Độ tươi / Nhiệt độ & Chống tràn"
+  MATERIAL_DURABILITY: "Chất lượng nguyên liệu & Hương vị"
+  FIT_SIZE: "Khẩu phần & Định lượng"
+  COMFORT_USABILITY: "Không gian / Tốc độ lên món"
+  PRICE_VALUE: "Giá cả & Độ xứng đáng"
+  PACKAGING_SHIPPING: "Đóng gói mang về & Giao hàng"
+  CUSTOMER_SERVICE: "Thái độ phục vụ & Xử lý sự cố"
+  ACCESSIBILITY_DESIGN: "Trình bày món & Vệ sinh"
+
+aspect_descriptions:
+  WATERPROOF: "Món nóng/lạnh đúng nhiệt độ, nước dùng không tràn đổ, trà/đá không bị tan nhạt."
+  MATERIAL_DURABILITY: "Hương vị ngon/nhạt/mặn/ngọt, độ tươi ngon của nguyên liệu, vệ sinh an toàn thực phẩm."
+  FIT_SIZE: "Khẩu phần nhiều hay ít, kích cỡ ly/tô (M/L), độ đầy đặn của topping."
+  COMFORT_USABILITY: "Thời gian chờ món, không gian quán thoáng mát, chỗ ngồi, wifi, gửi xe."
+  PRICE_VALUE: "Giá món ăn/đồ uống có hợp lý so với chất lượng và khẩu phần không."
+  PACKAGING_SHIPPING: "Hộp đựng mang về chắc chắn, đầy đủ muỗng đũa tương ớt, thời gian giao đồ ăn."
+  CUSTOMER_SERVICE: "Thái độ nhân viên phục vụ, thu ngân, tư vấn món và giải quyết khi thiếu/nhầm món."
+  ACCESSIBILITY_DESIGN: "Cách trang trí món ăn đẹp mắt, bảng hiệu, menu dễ đọc, vệ sinh bàn ghế."
+
+aspect_keywords:
+  WATERPROOF: ["tràn", "đổ", "nóng", "nguội", "lạnh", "tan đá", "nhạt", "nước dùng", "súp"]
+  MATERIAL_DURABILITY: ["ngon", "dở", "mặn", "ngọt", "nhạt", "tươi", "ôi", "thiu", "vị", "nấu", "nguyên liệu", "chất lượng"]
+  FIT_SIZE: ["ít", "nhiều", "khẩu phần", "phần", "đầy", "vơi", "size", "to", "nhỏ", "topping"]
+  COMFORT_USABILITY: ["chờ", "lâu", "ồn", "nóng", "thoáng", "chỗ ngồi", "gửi xe", "không gian", "lên món"]
+  PRICE_VALUE: ["giá", "đắt", "rẻ", "hợp lý", "tiền", "đáng", "phí"]
+  PACKAGING_SHIPPING: ["giao", "ship", "đóng gói", "hộp", "túi", "thiếu", "nhầm món", "muỗng", "đũa"]
+  CUSTOMER_SERVICE: ["nhân viên", "phục vụ", "thái độ", "tư vấn", "hỗ trợ", "cskh", "nhiệt tình", "thô lỗ"]
+  ACCESSIBILITY_DESIGN: ["trình bày", "đẹp", "sạch", "vệ sinh", "bẩn", "tóc", "menu", "trang trí"]
+
+guardrails:
+  overclaim_keywords:
+    - "ngon nhất việt nam 100%"
+    - "100% không bao giờ sai món"
+    - "hoàn hảo tuyệt đối"
+    - "chữa khỏi bệnh"
+  prohibited_policy_keywords:
+    - "tặng tiền đổi 5 sao"
+    - "hoàn tiền nếu đánh giá 5 sao"
+    - "xóa đánh giá 1 sao"
+    - "mua hộ đánh giá ảo"
+    - "chuyển khoản ngoài sàn"
+    - "zalo cá nhân để nhận hoàn tiền"
+  deadline_keywords:
+    - "giờ"
+    - "ngày"
+    - "tuần"
+    - "24h"
+    - "48h"
+    - "72h"
+    - "ngay"
+    - "trong vòng"
+
+playbook_rules:
+  - rule_id: "FNB_01"
+    aspect: "MATERIAL_DURABILITY"
+    trigger: "TOP_PAIN"
+    action_type: "PRODUCT_FIX"
+    is_marketing: false
+    title: "Chuẩn hóa định lượng nêm nếm và kiểm tra độ tươi nguyên liệu đầu ca"
+    what_to_do: "Kiểm tra lại công thức pha chế/nêm nếm theo ca, kiểm soát độ tươi nguyên liệu nhập buổi sáng và test ngẫu nhiên trước giờ cao điểm."
+    how_and_when: "Rà soát quy trình bếp/quầy bar và tập huấn nhân viên trong vòng 24h."
+    success_metric: "Giảm tỷ lệ phản hồi chê hương vị/độ tươi xuống dưới 5% trong 14 ngày."
+    effort: "MEDIUM"
+    impact: "HIGH"
+
+  - rule_id: "FNB_02"
+    aspect: "PACKAGING_SHIPPING"
+    trigger: "TOP_PAIN"
+    action_type: "OPS"
+    is_marketing: false
+    title: "Dán seal chống tràn nắp ly/hộp canh và checklist đối soát đơn mang về"
+    what_to_do: "Dùng màng bọc/seal nắp cho đồ nước, tách riêng đá/nước sốt và bắt buộc tích phiếu kiểm đủ món trước khi giao cho shipper."
+    how_and_when: "Áp dụng checklist đóng gói mới tại quầy giao nhận trong vòng 24h."
+    success_metric: "Giảm khiếu nại tràn đổ hoặc giao thiếu món xuống dưới 2% trong 14 ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+  - rule_id: "FNB_03"
+    aspect: "COMFORT_USABILITY"
+    trigger: "TOP_PAIN"
+    action_type: "OPS"
+    is_marketing: false
+    title: "Tối ưu luồng ra món giờ cao điểm và thông báo thời gian chờ rõ ràng"
+    what_to_do: "Sắp xếp bàn sơ chế trước các món bán chạy vào khung giờ 11h-13h và nhắc nhân viên báo trước thời gian chờ dự kiến cho khách."
+    how_and_when: "Triển khai điều phối ca trưa/tối mới trong vòng 48h."
+    success_metric: "Giảm 30% phản hồi chờ món lâu sau 14 ngày."
+    effort: "MEDIUM"
+    impact: "HIGH"
+
+  - rule_id: "FNB_04"
+    aspect: "CUSTOMER_SERVICE"
+    trigger: "TOP_PAIN"
+    action_type: "CUSTOMER_CARE"
+    is_marketing: true
+    title: "Thiết lập quy trình xin lỗi và bù món ngay cho khách gặp trải nghiệm chưa tốt"
+    what_to_do: "Đào tạo nhân viên tiếp nhận góp ý với thái độ cầu thị, chủ động liên hệ lại khách bị thiếu món hoặc phục vụ chậm để mời tặng voucher cho lần sau."
+    how_and_when: "Họp chấn chỉnh thái độ phục vụ và phản hồi khách trong vòng 24h."
+    success_metric: "Đạt tỷ lệ phản hồi 100% góp ý tiêu cực trong vòng 24h."
+    effort: "LOW"
+    impact: "HIGH"
+
+  - rule_id: "FNB_05"
+    aspect: "MATERIAL_DURABILITY"
+    trigger: "STRENGTH"
+    action_type: "CONTENT"
+    is_marketing: true
+    title: "Quay video quy trình chế biến sạch sẽ và trích dẫn lời khen món bán chạy"
+    what_to_do: "Tận dụng feedback khen hương vị ngon, nguyên liệu tươi để đăng bài Facebook, Zalo OA và gắn thẻ món Best-Seller tại quán."
+    how_and_when: "Chụp ảnh/quay video món nổi bật và đăng tải trong vòng 48h."
+    success_metric: "Tăng lượng khách ghé quán hoặc đặt đơn trực tiếp thêm 15% trong 14 ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+  - rule_id: "FNB_06"
+    aspect: "PRICE_VALUE"
+    trigger: "TOP_PAIN"
+    action_type: "PROMOTION"
+    is_marketing: true
+    title: "Thiết kế Combo trưa/nhóm tiết kiệm và tích điểm khách quen"
+    what_to_do: "Ra mắt combo món chính + đồ uống với mức giá tối ưu hơn gọi lẻ để nâng cao cảm nhận xứng đáng với giá tiền."
+    how_and_when: "Cập nhật menu combo và truyền thông tại quầy/fanpage trong vòng 48h."
+    success_metric: "Tăng tỷ lệ gọi combo và giá trị hóa đơn trung bình thêm 12% trong 14 ngày."
+    effort: "LOW"
+    impact: "MEDIUM"
+
+  - rule_id: "FNB_07"
+    aspect: "FIT_SIZE"
+    trigger: "TOP_PAIN"
+    action_type: "LISTING_UPDATE"
+    is_marketing: true
+    title: "Ghi rõ định lượng gram/size phần ăn trên menu và ứng dụng đặt món"
+    what_to_do: "Bổ sung mô tả cụ thể khẩu phần (dành cho 1-2 người, trọng lượng thịt/mì) giúp khách chọn đúng nhu cầu ngay từ đầu."
+    how_and_when: "Cập nhật menu hình ảnh trên tất cả kênh bán hàng trong vòng 48h."
+    success_metric: "Giảm phàn nàn về khẩu phần ít xuống dưới 5% trong 14 ngày."
+    effort: "LOW"
+    impact: "MEDIUM"
+
+  - rule_id: "FNB_08"
+    aspect: "ACCESSIBILITY_DESIGN"
+    trigger: "TOP_PAIN"
+    action_type: "OPS"
+    is_marketing: false
+    title: "Siết chặt checklist vệ sinh bàn ghế, khu vực bếp và bao bì trình bày món"
+    what_to_do: "Phân công nhân viên lau dọn bàn ngay sau mỗi lượt khách và kiểm tra ngoại quan hộp/tô sạch sẽ trước khi bưng ra."
+    how_and_when: "Áp dụng bảng kiểm vệ sinh theo giờ trong vòng 24h."
+    success_metric: "Đạt 98% phản hồi hài lòng về vệ sinh và trình bày món trong 14 ngày."
+    effort: "LOW"
+    impact: "HIGH"
+
+reply_templates:
+  greeting: "Dạ Quán xin chân thành cảm ơn Quý khách đã ghé thưởng thức và gửi góp ý quý báu."
+  aspect_handlers:
+    WATERPROOF: "Về nhiệt độ món ăn và tình trạng tràn đổ nước dùng khi mang về, Quán xin lỗi vì sự bất tiện và đang gia cố nắp seal chống tràn kỹ hơn ạ."
+    MATERIAL_DURABILITY: "Về hương vị và chất lượng nguyên liệu món ăn, Quán rất tiếc nếu lần này chưa hợp khẩu vị và đã ghi nhận để bếp điều chỉnh lại nêm nếm ngay."
+    FIT_SIZE: "Về khẩu phần và định lượng món, Quán xin ghi nhận góp ý để cân chỉnh phần ăn đầy đặn và ghi chú kích cỡ rõ ràng hơn trên menu."
+    COMFORT_USABILITY: "Về thời gian chờ món và sự thoải mái của không gian quán, Quán thành thật xin lỗi nếu Quý khách phải đợi lâu và đang tối ưu quy trình phục vụ giờ cao điểm."
+    PRICE_VALUE: "Quán luôn cân đối nguyên liệu tươi sạch trong tầm giá hợp lý và có thêm nhiều combo tiết kiệm hơn để phục vụ Quý khách."
+    PACKAGING_SHIPPING: "Về khâu đóng gói và giao hàng mang về, Quán xin lỗi nếu còn thiếu sót dụng cụ ăn uống hoặc bị xô lệch và sẽ kiểm tra kỹ đơn hơn."
+    CUSTOMER_SERVICE: "Quán chân thành xin lỗi nếu thái độ phục vụ của nhân viên chưa chu đáo và xin ghi nhận để rút kinh nghiệm, hỗ trợ Quý khách tận tâm hơn."
+    ACCESSIBILITY_DESIGN: "Về trình bày món ăn và vệ sinh khu vực bàn ngồi, Quán cảm ơn góp ý thẳng thắn của Quý khách để cải thiện sạch đẹp mỗi ngày."
+    GENERAL: "Quán đã ghi nhận góp ý của Quý khách và luôn sẵn sàng hỗ trợ tận tâm qua kênh CSKH chính thức trong vòng 24h ạ."
+  closing: "Rất mong được tiếp tục đón tiếp và phục vụ Quý khách hài lòng hơn trong những lần ghé tới!"
+
+# CreBy: MenBoyBMN

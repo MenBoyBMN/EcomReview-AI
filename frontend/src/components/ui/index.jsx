@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Info, ChevronDown, X } from 'lucide-react';
+import { Info, ChevronDown, X, Loader2, ServerOff, RefreshCw, Settings, Eye, EyeOff } from 'lucide-react';
 
 export function Card({ children, className = '', padding = 'p-5', ...props }) {
   return (
@@ -124,6 +124,7 @@ export function StatCard({
   icon: Icon,
   tone = 'indigo',
   footer,
+  loading = false,
 }) {
   const iconColors = {
     indigo: 'bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400',
@@ -138,6 +139,34 @@ export function StatCard({
     rose: 'text-rose-600 dark:text-rose-400',
     amber: 'text-amber-600 dark:text-amber-400',
   };
+
+  if (loading) {
+    return (
+      <Card className="flex flex-col justify-between gap-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-sm font-medium text-slate-600 dark:text-slate-300 truncate">
+            {label || 'Đang tải...'}
+          </span>
+          <div
+            className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+              iconColors[tone] || iconColors.indigo
+            }`}
+          >
+            <Loader2 className="w-4 h-4 animate-spin" />
+          </div>
+        </div>
+
+        <div className="space-y-2 animate-pulse">
+          <div className="h-8 w-28 rounded-lg bg-slate-200/80 dark:bg-slate-800" />
+          <div className="text-[11px] font-medium text-slate-400">Đang tải dữ liệu...</div>
+        </div>
+
+        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800/80 animate-pulse">
+          <div className="h-3.5 w-3/4 rounded bg-slate-200/70 dark:bg-slate-800" />
+        </div>
+      </Card>
+    );
+  }
 
   return (
     <Card className="flex flex-col justify-between gap-3">
@@ -319,6 +348,226 @@ export function Modal({ isOpen, onClose, title, subtitle, icon: Icon, children, 
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+export function LoadingSpinner({ size = 'md', className = '' }) {
+  const sizeClass = size === 'sm' ? 'w-4 h-4' : size === 'lg' ? 'w-7 h-7' : 'w-5 h-5';
+  return (
+    <Loader2
+      className={`animate-spin text-indigo-600 dark:text-indigo-400 shrink-0 ${sizeClass} ${className}`}
+    />
+  );
+}
+
+export function LoadingState({
+  title = 'Đang tải dữ liệu từ máy chủ...',
+  description = '',
+  fullScreen = false,
+  compact = false,
+  className = '',
+}) {
+  const content = (
+    <div
+      className={`flex flex-col items-center justify-center text-center ${
+        compact ? 'py-8 px-4 gap-2.5' : 'py-14 px-6 gap-3'
+      } ${className}`}
+    >
+      <div
+        className={`rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-100 dark:border-indigo-900/60 flex items-center justify-center ${
+          compact ? 'w-9 h-9' : 'w-12 h-12'
+        }`}
+      >
+        <Loader2
+          className={`animate-spin text-indigo-600 dark:text-indigo-400 ${
+            compact ? 'w-4 h-4' : 'w-6 h-6'
+          }`}
+        />
+      </div>
+      <div
+        className={`${
+          compact ? 'text-xs' : 'text-sm'
+        } font-semibold text-slate-800 dark:text-slate-100`}
+      >
+        {title}
+      </div>
+      {description && (
+        <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md leading-relaxed">
+          {description}
+        </p>
+      )}
+    </div>
+  );
+
+  if (fullScreen) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 px-4">
+        <div className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl p-6 flex flex-col items-center">
+          <img
+            src="/logo.svg"
+            alt="EcomReview AI"
+            className="w-11 h-11 rounded-2xl shadow-sm shadow-indigo-500/20 mb-2"
+          />
+          {content}
+        </div>
+      </div>
+    );
+  }
+
+  return content;
+}
+
+export function BackendErrorState({
+  title = 'Không thể kết nối tới máy chủ Backend',
+  message = '',
+  baseUrl = '',
+  onRetry,
+  retrying = false,
+  onSaveBaseUrl,
+  showConfig = false,
+  fullScreen = false,
+}) {
+  const [configOpen, setConfigOpen] = useState(false);
+  const [urlInput, setUrlInput] = useState(baseUrl || '');
+  const [apiKeyInput, setApiKeyInput] = useState(() => {
+    try {
+      return localStorage.getItem('ecomreview_api_key') || '';
+    } catch {
+      return '';
+    }
+  });
+
+  useEffect(() => {
+    setUrlInput(baseUrl || '');
+  }, [baseUrl]);
+
+  const handleSave = (e) => {
+    e.preventDefault();
+    onSaveBaseUrl?.({
+      baseUrl: urlInput.trim().replace(/\/+$/, ''),
+      apiKey: apiKeyInput,
+    });
+  };
+
+  const body = (
+    <div className="py-8 px-4 text-center flex flex-col items-center justify-center gap-3">
+      <div className="w-12 h-12 rounded-2xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+        <ServerOff className="w-6 h-6" />
+      </div>
+      <div className="space-y-1 max-w-lg">
+        <h3 className="text-base font-bold text-slate-900 dark:text-white">{title}</h3>
+        <p className="text-xs sm:text-sm text-rose-600 dark:text-rose-400 font-medium">
+          {message || 'Máy chủ Backend hiện không phản hồi.'}
+        </p>
+        <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed pt-1">
+          Hãy kiểm tra máy chủ Backend (FastAPI / Uvicorn) đã được khởi động chưa, sau đó bấm{' '}
+          <strong>Thử kết nối lại</strong>.
+        </p>
+        <div className="text-[11px] text-slate-400 pt-1">
+          Máy chủ mục tiêu:{' '}
+          <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+            {baseUrl || 'http://127.0.0.1:8000 (qua proxy /api)'}
+          </code>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-center gap-2 flex-wrap pt-1">
+        {onRetry && (
+          <Button variant="primary" size="md" onClick={onRetry} disabled={retrying}>
+            <RefreshCw className={`w-4 h-4 ${retrying ? 'animate-spin' : ''}`} />
+            <span>{retrying ? 'Đang kết nối lại...' : 'Thử kết nối lại'}</span>
+          </Button>
+        )}
+        {showConfig && onSaveBaseUrl && (
+          <Button
+            variant="secondary"
+            size="md"
+            onClick={() => setConfigOpen((v) => !v)}
+          >
+            <Settings className="w-4 h-4" />
+            <span>Cấu hình địa chỉ Backend</span>
+          </Button>
+        )}
+      </div>
+
+      {showConfig && onSaveBaseUrl && configOpen && (
+        <form
+          onSubmit={handleSave}
+          className="w-full max-w-md mt-2 p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-left space-y-3"
+        >
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+              Địa chỉ máy chủ Backend (API Base URL)
+            </label>
+            <input
+              type="text"
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              placeholder="Để trống (dùng proxy) hoặc http://127.0.0.1:8000"
+              className="w-full h-9 px-3 text-xs sm:text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+              Mã bảo mật API (Tùy chọn)
+            </label>
+            <PasswordInput
+              value={apiKeyInput}
+              onChange={(e) => setApiKeyInput(e.target.value)}
+              placeholder="Để trống nếu chạy nội bộ"
+              className="w-full h-9 px-3 text-xs sm:text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" size="sm" onClick={() => setConfigOpen(false)}>
+              Đóng
+            </Button>
+            <Button type="submit" variant="primary" size="sm" disabled={retrying}>
+              Lưu &amp; Thử lại
+            </Button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+
+  if (fullScreen) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 px-4 py-8">
+        <div className="w-full max-w-xl rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl p-6">
+          {body}
+        </div>
+      </div>
+    );
+  }
+
+  return <Card>{body}</Card>;
+}
+
+export function PasswordInput({
+  className = '',
+  wrapperClassName = 'w-full',
+  ...props
+}) {
+  const [visible, setVisible] = useState(false);
+
+  return (
+    <div className={`relative ${wrapperClassName}`}>
+      <input
+        {...props}
+        type={visible ? 'text' : 'password'}
+        className={`${className} pr-9`}
+      />
+      <button
+        type="button"
+        onClick={() => setVisible((v) => !v)}
+        aria-label={visible ? 'Ẩn nội dung' : 'Hiện nội dung'}
+        title={visible ? 'Ẩn' : 'Hiện'}
+        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition focus:outline-none"
+      >
+        {visible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+      </button>
     </div>
   );
 }

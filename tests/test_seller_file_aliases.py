@@ -46,11 +46,10 @@ class TestSellerBridgeAndConnectors:
     def test_hmac_webhook_ingest_verifies_signature_and_ingests(self, tmp_path, monkeypatch):
         monkeypatch.setenv("ECOMREVIEW_ENV", "development")
         monkeypatch.setenv("ECOMREVIEW_QUEUE_DISABLE", "true")
-        db_file = tmp_path / "webhook.db"
-        db = DatabaseManager(db_path=str(db_file))
+        db = DatabaseManager()
         shop = db.create_pilot_shop(slug="shop_hook", name="Shop Webhook")
 
-        app = create_app(db_path=str(db_file))
+        app = create_app()
         client = TestClient(app)
 
         payload_bytes = json.dumps(
@@ -125,11 +124,9 @@ class TestSellerBridgeAndConnectors:
         monkeypatch.setenv("ECOMREVIEW_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii"))
         monkeypatch.setenv("ECOMREVIEW_CORS_ORIGINS", "https://pilot.ecomreview.vn")
         monkeypatch.setenv("ECOMREVIEW_QUEUE_DISABLE", "true")
-
-        db_file = tmp_path / "webhook_prod.db"
-        db = DatabaseManager(db_path=str(db_file))
+        db = DatabaseManager()
         shop = db.create_pilot_shop(slug="shop_prod_wh", name="Shop Prod Webhook")
-        app = create_app(db_path=str(db_file))
+        app = create_app()
         client = TestClient(app, base_url="https://testserver")
 
         payload_bytes = json.dumps(

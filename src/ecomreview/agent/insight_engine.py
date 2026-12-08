@@ -19,6 +19,7 @@ from ecomreview.agent.evidence_selector import (
     get_emerging_general_issues,
     select_representative_evidence,
 )
+from ecomreview.agent.playbook_loader import load_shop_playbook
 from ecomreview.agent.tools_aggregator import (
     _confidence_tier,
     get_aspect_sentiment_stats,
@@ -26,6 +27,7 @@ from ecomreview.agent.tools_aggregator import (
     get_platform_comparison,
     wilson_ci_pct,
 )
+from ecomreview.channels import get_channel_label
 from ecomreview.db.database import DatabaseManager
 from ecomreview.llm_provider import get_default_llm_client, is_agent_llm_enabled
 from ecomreview.schemas import InsightStatement
@@ -39,7 +41,7 @@ BENIGN_PATTERNS = [
     re.compile(r"\b(?:ci|wilson)\s*95%\b", re.IGNORECASE),
     re.compile(r"\bkhoảng\s*tin\s*cậy\s*95%\b", re.IGNORECASE),
     re.compile(r"\b1\s*[-/]\s*1\b", re.IGNORECASE),
-    re.compile(r"\b(?:shp|tik|tts|syn)_\d+\b", re.IGNORECASE),
+    re.compile(r"\b(?:shp|tik|tts|syn|fb|rev)_\w+\b", re.IGNORECASE),
 ]
 
 ASPECT_VN_LABELS: dict[str, str] = {
@@ -92,9 +94,15 @@ def verify_numbers_in_statement(statement: str, allowed_numbers: dict[str, Any])
     return True
 
 
-def format_deterministic_insight(kind: str, aspect: str | None, numbers: dict[str, Any]) -> str:
+def format_deterministic_insight(
+    kind: str,
+    aspect: str | None,
+    numbers: dict[str, Any],
+    aspect_labels: dict[str, str] | None = None,
+) -> str:
     """Deterministic Python template guaranteeing 100% numeric grounding."""
-    asp_vn = ASPECT_VN_LABELS.get(aspect or "GENERAL", aspect or "Tổng thể")
+    labels_map = {**ASPECT_VN_LABELS, **(aspect_labels or {})}
+    asp_vn = labels_map.get(aspect or "GENERAL", aspect or "Tổng thể")
     if kind == "TOP_PAIN":
         return (
             f"Điểm đau cốt lõi cần xử lý ở khía cạnh {asp_vn}: Trong tổng số {numbers['total']} "
@@ -117,11 +125,22 @@ def format_deterministic_insight(kind: str, aspect: str | None, numbers: dict[st
             f"khía cạnh {asp_vn}."
         )
     if kind == "PLATFORM_GAP":
+        ch_a = str(numbers.get("channel_a") or "shopee")
+        ch_b = str(numbers.get("channel_b") or "tiktok")
+        if {ch_a, ch_b} == {"shopee", "tiktok"}:
+            return (
+                f"Chênh lệch trải nghiệm giữa hai sàn ở khía cạnh {asp_vn}: Tỷ lệ tiêu cực "
+                f"chênh lệch {numbers['gap_pct']}% (Shopee {numbers['shopee_neg_pct']}% trên "
+                f"{numbers['shopee_total']} mẫu so với TikTok {numbers['tiktok_neg_pct']}% "
+                f"trên {numbers['tiktok_total']} mẫu)."
+            )
+        ch_a_label = get_channel_label(ch_a)
+        ch_b_label = get_channel_label(ch_b)
         return (
-            f"Chênh lệch trải nghiệm giữa hai sàn ở khía cạnh {asp_vn}: Tỷ lệ tiêu cực chênh lệch "
-            f"{numbers['gap_pct']}% (Shopee {numbers['shopee_neg_pct']}% trên "
-            f"{numbers['shopee_total']} mẫu so với TikTok {numbers['tiktok_neg_pct']}% "
-            f"trên {numbers['tiktok_total']} mẫu)."
+            f"Chênh lệch trải nghiệm giữa các kênh ở khía cạnh {asp_vn}: Tỷ lệ tiêu cực "
+            f"chênh lệch {numbers['gap_pct']}% ({ch_a_label} {numbers['channel_a_neg_pct']}% trên "
+            f"{numbers['channel_a_total']} mẫu so với {ch_b_label} {numbers['channel_b_neg_pct']}% "
+            f"trên {numbers['channel_b_total']} mẫu)."
         )
     return (
         f"Ghi nhận {numbers.get('issue_count', 0)} phản hồi cần lưu ý "
@@ -144,15 +163,22 @@ class InsightEngine:
         self.use_llm = is_agent_llm_enabled() if use_llm is None else bool(use_llm)
 
     def _compose_statement(
-        self, kind: str, aspect: str | None, numbers: dict[str, Any]
+        self,
+        kind: str,
+        aspect: str | None,
+        numbers: dict[str, Any],
+        aspect_labels: dict[str, str] | None = None,
     ) -> tuple[str, str]:
         """Compose insight statement via LLM (with numeric check) or deterministic template."""
-        fallback_stmt = format_deterministic_insight(kind, aspect, numbers)
+        fallback_stmt = format_deterministic_insight(
+            kind, aspect, numbers, aspect_labels=aspect_labels
+        )
         if not self.use_llm:
             return fallback_stmt, "template"
 
         client = self._llm_client or get_default_llm_client()
-        asp_vn = ASPECT_VN_LABELS.get(aspect or "GENERAL", aspect or "Tổng thể")
+        labels_map = {**ASPECT_VN_LABELS, **(aspect_labels or {})}
+        asp_vn = labels_map.get(aspect or "GENERAL", aspect or "Tổng thể")
         prompt = (
             f"Hãy viết lại ngắn gọn, tự nhiên bằng tiếng Việt (40-400 ký tự) nhận định "
             f"kinh doanh cho loại insight `{kind}` ở khía cạnh `{asp_vn}`.\n"
@@ -191,6 +217,17 @@ class InsightEngine:
         run_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Detect statistical patterns, verify numbers, attach evidence, and save to DB."""
+        aspect_labels: dict[str, str] = {}
+        try:
+            pb = load_shop_playbook(db=self.db, scenario_tag=scenario_tag)
+            raw_lbls = pb.get("aspect_labels") or {}
+            if isinstance(raw_lbls, dict) and pb.get("industry") != "raincoat":
+                aspect_labels = {
+                    str(k): f"{v} ({k})" for k, v in raw_lbls.items() if str(v).strip()
+                }
+        except Exception:
+            aspect_labels = {}
+
         stats = get_aspect_sentiment_stats(scenario_tag=scenario_tag, min_n=min_n, db=self.db)
         # If scenario is small (<5 per aspect), fallback to min_n=2 so insights are still generated
         if not stats:
@@ -215,7 +252,9 @@ class InsightEngine:
                 "ci_low": s["ci_low"],
                 "ci_high": s["ci_high"],
             }
-            stmt, stmt_source = self._compose_statement("TOP_PAIN", asp, numbers)
+            stmt, stmt_source = self._compose_statement(
+                "TOP_PAIN", asp, numbers, aspect_labels=aspect_labels
+            )
             ev_ids = select_representative_evidence(
                 scenario_tag, aspect=asp, polarity="negative", db=self.db
             )
@@ -252,7 +291,9 @@ class InsightEngine:
                 "pos_ci_low": s["pos_ci_low"],
                 "pos_ci_high": s["pos_ci_high"],
             }
-            stmt, stmt_source = self._compose_statement("STRENGTH", asp, numbers)
+            stmt, stmt_source = self._compose_statement(
+                "STRENGTH", asp, numbers, aspect_labels=aspect_labels
+            )
             ev_ids = select_representative_evidence(
                 scenario_tag, aspect=asp, polarity="positive", db=self.db
             )
@@ -298,7 +339,9 @@ class InsightEngine:
                 "neg_count": h_cnt,
                 "neg_pct": h_pct,
             }
-            stmt, stmt_source = self._compose_statement("HIDDEN_COMPLAINT", dom_asp, numbers)
+            stmt, stmt_source = self._compose_statement(
+                "HIDDEN_COMPLAINT", dom_asp, numbers, aspect_labels=aspect_labels
+            )
             dom_hidden_rids = [h["review_id"] for h in hidden if h.get("aspect") == dom_asp]
             ev_ids = list(dict.fromkeys(dom_hidden_rids))[:4]
             if len(ev_ids) < 2:
@@ -318,7 +361,7 @@ class InsightEngine:
                 }
             )
 
-        # 4. PLATFORM_GAP (Shopee vs TikTok Shop difference >= 20%)
+        # 4. PLATFORM_GAP (Any two active channels difference >= 20%)
         gaps = [
             g
             for g in get_platform_comparison(scenario_tag=scenario_tag, min_n=2, db=self.db)
@@ -327,16 +370,30 @@ class InsightEngine:
         if gaps:
             g = gaps[0]
             asp = g["aspect"]
+            ch_a = g.get("channel_a", "shopee")
+            ch_b = g.get("channel_b", "tiktok")
+            ch_a_neg = g.get("channel_a_neg_pct", g["shopee_neg_pct"])
+            ch_a_tot = g.get("channel_a_total", g["shopee_total"])
+            ch_b_neg = g.get("channel_b_neg_pct", g["tiktok_neg_pct"])
+            ch_b_tot = g.get("channel_b_total", g["tiktok_total"])
             numbers = {
+                "channel_a": ch_a,
+                "channel_b": ch_b,
+                "channel_a_neg_pct": ch_a_neg,
+                "channel_a_total": ch_a_tot,
+                "channel_b_neg_pct": ch_b_neg,
+                "channel_b_total": ch_b_tot,
                 "gap_pct": g["gap_pct"],
                 "shopee_neg_pct": g["shopee_neg_pct"],
                 "shopee_total": g["shopee_total"],
                 "tiktok_neg_pct": g["tiktok_neg_pct"],
                 "tiktok_total": g["tiktok_total"],
-                "total": g["shopee_total"] + g["tiktok_total"],
-                "neg_pct": max(g["shopee_neg_pct"], g["tiktok_neg_pct"]),
+                "total": ch_a_tot + ch_b_tot,
+                "neg_pct": max(ch_a_neg, ch_b_neg),
             }
-            stmt, stmt_source = self._compose_statement("PLATFORM_GAP", asp, numbers)
+            stmt, stmt_source = self._compose_statement(
+                "PLATFORM_GAP", asp, numbers, aspect_labels=aspect_labels
+            )
             ev_ids = select_representative_evidence(
                 scenario_tag, aspect=asp, polarity="negative", db=self.db
             )
@@ -363,7 +420,9 @@ class InsightEngine:
                 "neg_count": emerging["issue_count"],
                 "neg_pct": emerging["issue_pct"],
             }
-            stmt, stmt_source = self._compose_statement("EMERGING_ISSUE", "GENERAL", numbers)
+            stmt, stmt_source = self._compose_statement(
+                "EMERGING_ISSUE", "GENERAL", numbers, aspect_labels=aspect_labels
+            )
             ev_ids = emerging["evidence_ids"]
             if len(ev_ids) < 2:
                 ev_ids = select_representative_evidence(scenario_tag, db=self.db)

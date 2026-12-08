@@ -14,6 +14,26 @@ aspect_labels:
   CUSTOMER_SERVICE: "Bảo hành & Hướng dẫn"
   ACCESSIBILITY_DESIGN: "Thẩm mỹ & Màu sắc"
 
+aspect_descriptions:
+  WATERPROOF: "Khả năng giữ nhiệt, chống rò rỉ nước qua gioăng cao su hoặc nắp đậy."
+  MATERIAL_DURABILITY: "Độ dày dặn của nhựa/inox/gỗ, độ bền mối hàn, không nứt vỡ cong vênh."
+  FIT_SIZE: "Kích thước, dung tích thực tế (lít, cm) có khớp thông số mô tả không."
+  COMFORT_USABILITY: "Dễ lắp ráp, dễ vệ sinh chùi rửa, tiếng ồn khi vận hành, tiện lợi sử dụng."
+  PRICE_VALUE: "Giá bán có xứng đáng với độ hoàn thiện và công năng sản phẩm."
+  PACKAGING_SHIPPING: "Chèn xốp chống va đập, đủ ốc vít phụ kiện, không móp vỡ khi giao."
+  CUSTOMER_SERVICE: "Hỗ trợ gửi bù linh kiện thiếu, hướng dẫn lắp đặt và bảo hành."
+  ACCESSIBILITY_DESIGN: "Màu sắc trang nhã, kiểu dáng gọn đẹp hợp không gian nhà."
+
+aspect_keywords:
+  WATERPROOF: ["rò", "rỉ", "kín", "gioăng", "tràn", "giữ nhiệt", "thấm", "nước"]
+  MATERIAL_DURABILITY: ["nhựa", "inox", "dày", "mỏng", "bền", "nứt", "vỡ", "gỉ", "chắc"]
+  FIT_SIZE: ["kích thước", "dung tích", "to", "nhỏ", "rộng", "vừa", "lít", "size"]
+  COMFORT_USABILITY: ["lắp", "dễ dùng", "tiện", "vệ sinh", "ồn", "nặng", "nhẹ"]
+  PRICE_VALUE: ["giá", "tiền", "đắt", "rẻ", "đáng", "hợp lý"]
+  PACKAGING_SHIPPING: ["đóng gói", "giao", "ship", "xốp", "móp", "vỡ", "thiếu ốc"]
+  CUSTOMER_SERVICE: ["bảo hành", "hướng dẫn", "hỗ trợ", "cskh", "tư vấn", "bù linh kiện"]
+  ACCESSIBILITY_DESIGN: ["màu", "đẹp", "thẩm mỹ", "thiết kế", "gọn", "kiểu dáng"]
+
 guardrails:
   overclaim_keywords:
     - "không bao giờ vỡ"

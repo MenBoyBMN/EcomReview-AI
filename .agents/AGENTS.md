@@ -6,12 +6,12 @@ Chào mừng bạn đến với không gian làm việc của **EcomReview AI**.
 
 ## 1. Tầm Nhìn Sản Phẩm & Triết Lý Cốt Lõi (Production-First Philosophy)
 
-**EcomReview AI** là nền tảng SaaS / AI Engine thực chiến chuyên phân tích phản hồi khách hàng tiếng Việt theo khía cạnh (**Aspect-Based Sentiment Analysis — ABSA**), phát hiện sớm rủi ro chất lượng hàng hóa, tự động lập kế hoạch hành động Marketing / Vận hành khả thi và hỗ trợ chăm sóc khách hàng (CSKH) tự động cho các gian hàng thương mại điện tử (**Shopee**, **TikTok Shop**).
+**EcomReview AI** là nền tảng SaaS / AI Engine thực chiến chuyên phân tích phản hồi khách hàng tiếng Việt theo khía cạnh (**Aspect-Based Sentiment Analysis — ABSA**), phát hiện sớm rủi ro chất lượng hàng hóa, tự động lập kế hoạch hành động Marketing / Vận hành khả thi và hỗ trợ chăm sóc khách hàng (CSKH) tự động cho các doanh nghiệp bán lẻ đa kênh (**Shopee**, **TikTok Shop**, **Facebook**, **Website**, **Offline**).
 
 - **Định hướng cốt lõi (Production-First):** Xây dựng một sản phẩm phần mềm hoàn chỉnh, ổn định, bảo mật, có khả năng chịu lỗi cao (fault-tolerant), sẵn sàng vận hành thực tế hàng ngày tại các doanh nghiệp vừa và nhỏ (SMEs) thay vì chỉ dừng ở mô hình thử nghiệm học thuật.
 - **Chu trình khép kín (Closed-Loop Operations):**
-  `Thu thập & Khử khuẩn PII` $\rightarrow$ `Phân tích ABSA đa tầng` $\rightarrow$ `Thống kê xác thực & Cảnh báo sớm (Z-test)` $\rightarrow$ `Lập kế hoạch & Kiểm duyệt R1–R7` $\rightarrow$ `Phê duyệt thực thi & Soạn phản hồi CSKH G1–G6` $\rightarrow$ `Đo lường hiệu quả sau can thiệp (Impact Tracking) & Xuất báo cáo điều hành`.
-- **Ngành hàng triển khai trọng tâm:** Ngành hàng Áo mưa thời trang & tiện lợi (và dễ dàng mở rộng sang các ngành hàng tiêu dùng nhanh/thời trang khác thông qua cấu hình Playbook YAML).
+  `Thu thập đa kênh & Khử khuẩn PII` $\rightarrow$ `Phân tích ABSA đa tầng` $\rightarrow$ `Thống kê xác thực & Cảnh báo sớm (Z-test)` $\rightarrow$ `Lập kế hoạch & Kiểm duyệt R1–R7` $\rightarrow$ `Phê duyệt thực thi & Soạn phản hồi CSKH G1–G6` $\rightarrow$ `Đo lường hiệu quả sau can thiệp (Impact Tracking) & Xuất báo cáo điều hành`.
+- **Đa ngành hàng (Multi-Industry Playbooks):** Mặc định triển khai chuyên sâu cho ngành hàng Áo mưa (`playbook_aomua.yaml`) và hỗ trợ sẵn 7 ngành hàng khác qua `knowledge/templates/` (`fashion`, `cosmetics`, `home_living`, `electronics`, `fnb`, `services`, `retail`).
 
 ---
 
@@ -35,7 +35,7 @@ Mọi thay đổi mã nguồn, bổ sung tính năng hoặc tối ưu hóa hệ 
      1. Tự động ẩn danh thông tin cá nhân (`scrub_pii`: SĐT, Email, đường dẫn lạ) và khử khuẩn chuỗi đầu vào (loại bỏ ký tự điều khiển, giới hạn độ dài, phát hiện mẫu Prompt Injection).
      2. Cô lập dữ liệu khách hàng trong thẻ XML `<customer_review>...</customer_review>`.
      3. Ép kiểu đầu ra nghiêm ngặt qua Pydantic v2 (`Structured Output`) kèm cơ chế tự phục hồi (`Self-Healing JSON Retry`).
-     4. Kết nối CSDL ở chế độ chỉ đọc (`read_only=True`) cho toàn bộ tiến trình suy luận của Agent; bảo vệ REST API bằng `X-API-Key` và cấu hình CORS chặt chẽ.
+     4. Kết nối CSDL ở chế độ chỉ đọc (`read_only=True` / `DATABASE_URL_RO`) cho toàn bộ tiến trình suy luận của Agent; bảo vệ REST API bằng **JWT + RBAC (`admin`, `owner`, `cskh`)**, `X-API-Key`, mã hóa secret bằng Fernet (`crypto.py`), rate-limiting qua Redis và cấu hình CORS chặt chẽ.
 
 4. **Kiến Trúc State-Graph Thuần & Kiểm Duyệt Tự Động Kép (Pure Python State-Graph & Dual Guardrails):**
    - Sử dụng Python State-Graph thuần (`graph_runner.py`), không phụ thuộc vào các framework cồng kềnh dễ gãy khi nâng cấp phiên bản.
@@ -43,8 +43,8 @@ Mọi thay đổi mã nguồn, bổ sung tính năng hoặc tối ưu hóa hệ 
    - **Kiểm duyệt Phản hồi CSKH (`ReplyAssistant` G1–G6):** Mọi bản nháp trả lời khách hàng phải tuân thủ 6 rào chắn an toàn (không cam kết quá đà, không gạ sửa sao, không điều hướng giao dịch ngoài sàn, không lộ PII, đúng độ dài và giải quyết đúng khía cạnh bị phàn nàn).
 
 5. **Khả Năng Chịu Lỗi Cao & Tối Ưu Chi Phí Vận Hành (High Availability & Cost Resilience):**
-   - **Đa động cơ AI (`UnifiedLLMClient`):** Hỗ trợ chuyển đổi mượt mà giữa Cloud AI (`Gemini Flash`) và Local AI (`Ollama qwen2.5:7b`), tự động sửa lỗi JSON lệch chuẩn và tự động chuyển về bộ phân tích quy tắc xác định (`B1RuleAnalyzer`) khi mất kết nối mạng hoặc hết hạn mức API.
-   - **Cơ sở dữ liệu linh hoạt & Cache thông minh:** Hỗ trợ song song **PostgreSQL 16** (môi trường Production/Docker) và **SQLite** (triển khai cục bộ gọn nhẹ), kết hợp bộ nhớ đệm SHA-256 (`DEMO_CACHE_MODE`) giúp giảm thiểu chi phí gọi LLM cho các đánh giá trùng lặp.
+   - **Đa động cơ AI (`UnifiedLLMClient` & `hybrid_router.py`):** Hỗ trợ chuyển đổi mượt mà giữa Cloud AI (`Gemini`) và Local AI (`Ollama`, mặc định `qwen3:4b`), quản lý hạn mức theo từng động cơ (`billing/quota_service.py`), tự động sửa lỗi JSON lệch chuẩn và tự động chuyển về bộ phân tích quy tắc xác định (`B1RuleAnalyzer`) khi mất kết nối mạng hoặc hết hạn mức API.
+   - **Hạ tầng Production & Cache thông minh:** Vận hành trên **PostgreSQL 16** (quản lý schema bằng **Alembic**), **Redis 7 + RQ Worker** cho hàng đợi tác vụ nền và rate-limit, kết hợp bộ nhớ đệm SHA-256 ưu tiên Redis (`cache_store.py`) giúp giảm thiểu chi phí gọi LLM cho các đánh giá trùng lặp.
 
 ---
 
@@ -83,12 +83,12 @@ Mọi thay đổi mã nguồn, bổ sung tính năng hoặc tối ưu hóa hệ 
 | Hạng Mục | Công Nghệ | Chi Tiết Kỹ Thuật Trong Production |
 | :--- | :--- | :--- |
 | **Ngôn Ngữ & Runtime** | Python 3.11+ & Node.js | Môi trường ảo `.venv` cho Backend, Vite/Node cho Frontend |
-| **AI / LLM Layer** | UnifiedLLMClient | Cloud `Gemini Flash` (`google-genai`), Local `Ollama (qwen2.5:7b)`, Self-Healing JSON Retry, `B1RuleAnalyzer` Fallback |
-| **Cơ Sở Dữ Liệu** | PostgreSQL 16 & SQLite | Hỗ trợ Dual-Backend (`database.py`), tách biệt kết nối Read-Write và Read-Only (`DATABASE_URL_RO`) |
-| **Backend REST API** | FastAPI + Uvicorn | 15 RESTful API Endpoints, OpenAPI 3.1 / Swagger UI, xác thực `X-API-Key`, kiểm toán `X-Reviewer`, Background Jobs |
-| **Frontend Web App** | React 18 + Vite 6 | TailwindCSS 3, Recharts trực quan hóa dữ liệu, Lucide Icons, giao diện điều hành hiện đại (`frontend/`) |
+| **AI / LLM Layer** | UnifiedLLMClient | Cloud `Gemini` (`google-genai`), Local `Ollama` (`qwen3:4b`), `hybrid_router.py`, `ai_resilience.py`, Self-Healing JSON Retry, `B1RuleAnalyzer` Fallback |
+| **Cơ Sở Dữ Liệu & Queue** | PostgreSQL 16 + Redis 7 | Schema quản lý bằng **Alembic**, tách biệt kết nối Read-Write và Read-Only (`DATABASE_URL_RO`), hàng đợi nền **RQ Worker** & Redis-first SHA-256 cache |
+| **Backend REST API** | FastAPI + Uvicorn | RESTful API (`api/main.py` & `api/routers/`), OpenAPI 3.1 / Swagger UI, xác thực **JWT/RBAC** + `X-API-Key`, kiểm toán `X-Reviewer`, rate-limit & metrics |
+| **Frontend Web App** | React 18 + Vite 6 | TailwindCSS 3, Recharts trực quan hóa dữ liệu, Lucide Icons, giao diện SaaS đa kênh & Admin Console (`frontend/`) |
 | **Báo Cáo Điều Hành** | OpenPyXL + HTML/PDF | Xuất báo cáo quản trị Excel 6-sheet chuyên sâu (`.xlsx`) và báo cáo HTML chuẩn in ấn PDF (`reporting.py`) |
-| **Đóng Gói & Kiểm Thử** | Docker Compose & Pytest | Điều phối container (`db`, `api`), bộ kiểm thử tự động `pytest`, kiểm tra chất lượng mã nguồn với `ruff` |
+| **Đóng Gói & Kiểm Thử** | Docker Compose & Pytest | Điều phối 5 container (`db`, `redis`, `api`, `worker`, `frontend`), bộ kiểm thử tự động `pytest`, kiểm tra chất lượng mã nguồn với `ruff` |
 
 ---
 
@@ -96,55 +96,52 @@ Mọi thay đổi mã nguồn, bổ sung tính năng hoặc tối ưu hóa hệ 
 
 ```text
 ecomreview/
+├── alembic/                  # Quản lý migration schema PostgreSQL 16 (alembic.ini + versions/)
 ├── data/
-│   ├── cache/                # Bộ nhớ đệm phản hồi AI theo SHA-256 (tiết kiệm token)
-│   └── ecomreview.db         # Cơ sở dữ liệu SQLite cục bộ (khi chạy chế độ local)
+│   └── cache/                # Bộ nhớ đệm phản hồi AI theo SHA-256 (fallback cục bộ khi không dùng Redis)
 ├── docker/
-│   ├── api/Dockerfile        # Dockerfile đóng gói dịch vụ FastAPI Backend
-│   └── db/init.sql           # Script khởi tạo schema và quyền READ-ONLY trên PostgreSQL 16
+│   ├── api/Dockerfile        # Dockerfile đóng gói dịch vụ FastAPI Backend & RQ Worker
+│   ├── caddy/Caddyfile       # Cấu hình reverse proxy HTTPS Caddy
+│   ├── db/                   # Script khởi tạo schema (init.sql) và role READ-ONLY (02_init_roles.sh)
+│   └── frontend/             # Dockerfile & nginx.conf cho React Frontend
 ├── frontend/                 # Ứng dụng Web Frontend (React 18 + Vite 6 + TailwindCSS + Recharts)
 │   ├── src/
-│   │   ├── api/client.js     # HTTP Client kết nối 15 endpoints của FastAPI Backend
-│   │   ├── components/       # OverviewTab, InsightsAlertsTab, ActionsTab, ReviewsCskhTab, Modals
-│   │   └── constants/        # Định nghĩa nhãn hiển thị 8 khía cạnh ABSA
+│   │   ├── api/client.js     # HTTP Client kết nối FastAPI Backend
+│   │   ├── components/       # OverviewTab, InsightsAlertsTab, ActionsTab, CskhInboxTab, AdminConsoleTab, Modals
+│   │   └── constants/        # Định nghĩa nhãn hiển thị khía cạnh ABSA đa ngành
 │   └── package.json
 ├── knowledge/
-│   ├── playbook_aomua.yaml   # Tri thức miền vận hành (12 mẫu hành động chuẩn & ngưỡng kích hoạt)
+│   ├── playbook_aomua.yaml   # Tri thức miền mặc định ngành Áo mưa
+│   ├── templates/            # 7 Playbook ngành hàng (fashion, cosmetics, home_living, electronics, fnb, services, retail)
 │   └── vn_social_lexicon.yaml # Từ điển chuẩn hóa Teencode, tiếng lóng & từ khóa cảm xúc TMĐT
-├── prompts/                  # Quản lý phiên bản System Prompts (analyzer, planner, reply)
+├── prompts/                  # Quản lý phiên bản System Prompts (analyzer_v2_frozen, analyzer_v2_local_compact, planner_v1, reply_v1)
 ├── results/
 │   └── traces/               # Lưu vết thực thi State-Graph (JSON trace logs phục vụ kiểm toán)
 ├── scripts/
-│   ├── ingest.py             # Công cụ CLI nạp dữ liệu hàng loạt vào hệ thống
-│   ├── migrate_sqlite_to_pg.py # Công cụ đồng bộ dữ liệu từ SQLite sang PostgreSQL 16
-│   └── seed_demo.py          # Khởi tạo dữ liệu vận hành mẫu cho môi trường mới
+│   ├── backfill_daily_metrics.py # Backfill bảng tổng hợp daily_aspect_metrics
+│   ├── backup_pg.sh          # Script sao lưu PostgreSQL định kỳ
+│   ├── create_pilot_shop.py  # Công cụ CLI khởi tạo shop Pilot và tài khoản Owner/CSKH/Admin
+│   └── sync_scheduler.py     # Bộ lập lịch tự động đồng bộ đánh giá sàn TMĐT & weekly digest
 ├── src/ecomreview/
 │   ├── schemas.py            # Hợp đồng dữ liệu Pydantic v2 toàn hệ thống
 │   ├── security.py           # Khử khuẩn Prompt Injection, ẩn danh PII & cô lập thẻ XML
+│   ├── crypto.py             # Mã hóa/giải mã secret (Fernet) cho token sàn & webhook
+│   ├── channels.py           # Định nghĩa 5 loại gian hàng/kênh (shopee, tiktok, facebook, website, offline)
 │   ├── normalize.py          # Chuẩn hóa văn bản tiếng Việt & giải mã Teencode
 │   ├── llm_provider.py       # UnifiedLLMClient (Cloud Gemini + Local Ollama + Auto-Repair)
 │   ├── ingest_service.py     # Dịch vụ tiếp nhận, làm sạch và phân tích lô đánh giá mới
 │   ├── reporting.py          # Động cơ xuất báo cáo điều hành Excel 6-sheet & HTML/PDF
-│   ├── db/
-│   │   └── database.py       # Quản lý kết nối PostgreSQL 16 / SQLite & phân quyền Read-Only
-│   ├── analyze/
-│   │   ├── a1_gemini.py      # Bộ phân tích ABSA bằng LLM (Structured Output + Cache)
-│   │   ├── b1_rule.py        # Bộ phân tích quy tắc tốc độ cao (Deterministic Fallback)
-│   │   └── factory.py        # Factory khởi tạo bộ phân tích theo cấu hình vận hành
-│   ├── agent/
-│   │   ├── tools_aggregator.py # Tính toán KPI, Wilson 95% CI & kiểm thực số học
-│   │   ├── insight_engine.py # Phát hiện 5 loại Insight, xu hướng thời gian & cảnh báo Z-test
-│   │   ├── evidence_selector.py # Tuyển chọn đánh giá bằng chứng tiêu biểu nhất
-│   │   ├── planner.py        # Lập kế hoạch hành động Marketing & Vận hành
-│   │   ├── critic.py         # Kiểm duyệt tự động theo 7 luật R1–R7 & Auto-Repair
-│   │   ├── graph_runner.py   # Điều phối luồng State-Graph E2E
-│   │   └── reply_assistant.py # Trợ lý soạn thảo phản hồi CSKH tuân thủ 6 luật G1–G6
-│   └── api/
-│       ├── main.py           # 15 RESTful API Endpoints phục vụ ứng dụng Production
-│       └── security_deps.py  # Middleware xác thực X-API-Key & X-Reviewer
-├── tests/                    # Bộ kiểm thử tự động toàn diện (Unit, API, Security, Regression)
-├── Abount_System/            # Kho lưu trữ tài liệu thiết kế gốc, lịch sử thực nghiệm & nghiên cứu
-├── docker-compose.yml        # Cấu hình triển khai dịch vụ Production (PostgreSQL + FastAPI)
+│   ├── alerts/               # Gửi cảnh báo chủ động (Telegram / Webhook)
+│   ├── billing/              # Quản lý gói dịch vụ & hạn mức theo động cơ AI (quota_service.py)
+│   ├── connectors/           # Kết nối 2 chiều Shopee, TikTok Shop, Facebook
+│   ├── jobs/                 # Xử lý tác vụ nền bền vững qua Redis RQ (queue_worker.py)
+│   ├── db/                   # DatabaseManager PostgreSQL 16 (database.py) & kho dữ liệu kênh (channel_repo.py)
+│   ├── analyze/              # a1_gemini.py, b1_rule.py, factory.py, cache_store.py, hybrid_router.py, ai_resilience.py
+│   ├── agent/                # tools_aggregator, insight_engine, evidence_selector, planner, critic, graph_runner, reply_assistant, playbook_loader, marketing_assets
+│   └── api/                  # FastAPI main.py, routers/ (channel_analytics, facebook, offline_cskh, website_bridge), auth, security_deps, rate_limit, metrics
+├── tests/                    # Bộ kiểm thử tự động toàn diện (Unit, API, Security, RBAC, Multi-Channel, Regression)
+├── Abount_System/            # Kho lưu trữ tài liệu thiết kế, báo cáo tuần & tóm tắt (không tham gia runtime)
+├── docker-compose.yml        # Cấu hình triển khai Production (db, redis, api, worker, frontend)
 ├── pyproject.toml            # Cấu hình gói phần mềm, Pytest và Ruff linter
 └── README.md                 # Tài liệu hướng dẫn triển khai và vận hành hệ thống
 ```

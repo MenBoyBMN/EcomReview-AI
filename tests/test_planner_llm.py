@@ -92,7 +92,7 @@ class TestActionPlannerLLM:
         assert any("R4: tránh overclaim" in pr for pr in fake_llm.prompts)
 
     def test_graph_runner_records_llm_planner_mode(self, tmp_path):
-        db = DatabaseManager(tmp_path / "test_llm_graph.db")
+        db = DatabaseManager()
         for i in range(6):
             pol = "negative" if i < 4 else "positive"
             db.upsert_review_and_opinions(
